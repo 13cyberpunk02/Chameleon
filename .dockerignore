@@ -4,3 +4,7 @@
 **/bin
 **/obj
 src/Chameleon.UI
+deploy
+scripts
+assets
+*.md

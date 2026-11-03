@@ -1,9 +1,12 @@
-﻿// Сервер Chameleon. Конфигурация через переменные окружения (удобно для Docker):
+// Сервер Chameleon. Конфигурация через переменные окружения (удобно для Docker):
 //   CHAMELEON_LISTEN   адрес прослушивания        (по умолчанию 0.0.0.0:8443)
 //   CHAMELEON_KEY_FILE файл со статическим ключом  (по умолчанию /data/server.key)
 //   CHAMELEON_SNI      домен прикрытия / CN серта  (по умолчанию www.example-cdn.com)
 //   CHAMELEON_CERT_PFX путь к .pfx (боевой серт)   (иначе - самоподписанный по SNI)
 //   CHAMELEON_CERT_PASS пароль к .pfx
+//   CHAMELEON_CERT_PEM / CHAMELEON_KEY_PEM  сертификат и ключ в PEM (Let's Encrypt). Файлы
+//                      проверяются раз в минуту: выпуск и продление подхватываются без перезапуска
+//   CHAMELEON_PROXY_PROTOCOL=1  перед TLS идёт PROXY-заголовок (сервер стоит за nginx stream)
 //   CHAMELEON_DECOY    сайт-декой host:port, без TLS (иначе - статическая заглушка)
 //   CHAMELEON_API_TOKEN токен панели/API           (пусто - API выключен)
 //   CHAMELEON_API_LISTEN префикс HttpListener      (по умолчанию http://+:9090/)
@@ -48,7 +51,8 @@ Console.WriteLine("КОНФИГ-ССЫЛКА (скопируйте целико�
 Console.WriteLine($"  {BuildLink(publicAddr, pubKeyHex, sni, profileName)}");
 Console.WriteLine();
 
-using var cert = LoadCert(certPem, keyPem, certPfx, certPass, sni);
+using var certs = new CertificateSource(certPem, keyPem, certPfx, certPass, sni);
+Console.WriteLine($"cert   : {certs.Describe()}");
 var endpoint = ParseListen(listen);
 var decoyEndpoint = decoy is null ? null : ParseDecoy(decoy);
 
@@ -65,7 +69,7 @@ var events = new Chameleon.Core.Proxy.ServerEventLog();
 events.Logged += e =>
     Console.WriteLine($"{e.TimeUtc:yyyy-MM-dd HH:mm:ss}Z  [{e.Event,-10}] {e.RemoteIp,-15}  {e.Detail}");
 
-await using var server = ChameleonServer.Start(endpoint, serverStatic, TlsCarrier.Server(cert), decoyEndpoint,
+await using var server = ChameleonServer.Start(endpoint, serverStatic, TlsCarrier.Server(() => certs.Current), decoyEndpoint,
     events: events, proxyProtocol: proxyProtocol, clients: store);
 
 server.SessionClosed += (sid, key, down, up) => store.AddClosedSession(key, down, up);
@@ -103,10 +107,8 @@ ManagementApi? api = null;
 if (!string.IsNullOrWhiteSpace(apiToken))
 {
     var apiTrustProxy = Env("CHAMELEON_API_TRUST_PROXY", "0") is "1" or "true";
-    var ownCertificate = (certPem is { Length: > 0 } && keyPem is { Length: > 0 } && File.Exists(certPem) && File.Exists(keyPem)) ||
-                         (certPfx is { Length: > 0 } && File.Exists(certPfx));
     api = new ManagementApi(apiListen, apiToken, server, events, store, pubKeyHex, sni, publicAddr,
-        ownCertificate, decoyEndpoint is not null, apiTrustProxy);
+        () => certs.IsOwn, decoyEndpoint is not null, apiTrustProxy);
     api.Start();
     Console.WriteLine($"management API: {apiListen} (Bearer-токен задан)");
 }
@@ -150,22 +152,6 @@ static KeyPair LoadOrCreateKey(string path)
     Console.WriteLine($"(сгенерирован новый ключ сервера → {path})");
     return new KeyPair(fresh, X25519.ScalarMultBase(fresh));
 }
-
-static X509Certificate2 LoadCert(string? certPem, string? keyPem, string? pfx, string? pass, string sni)
-{
-    if (certPem is { Length: > 0 } && keyPem is { Length: > 0 } && File.Exists(certPem) && File.Exists(keyPem))
-    {
-        using var fromPem = X509Certificate2.CreateFromPemFile(certPem, keyPem);
-        return LoadPfxBytes(fromPem.Export(X509ContentType.Pfx), null);
-    }
-
-    if (pfx is { Length: > 0 } && File.Exists(pfx))
-        return LoadPfxBytes(File.ReadAllBytes(pfx), pass);
-    return TlsCarrier.CreateSelfSignedCertificate(sni);
-}
-
-static X509Certificate2 LoadPfxBytes(byte[] pfx, string? pass) =>
-    X509CertificateLoader.LoadPkcs12(pfx, pass, X509KeyStorageFlags.Exportable);
 
 static IPEndPoint ParseListen(string s)
 {

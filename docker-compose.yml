@@ -1,23 +1,67 @@
+# Схема: интернет -> nginx (80, 443) -> chameleon. Сертификат Let's Encrypt выпускает и
+# продлевает контейнер certbot, сервер подхватывает его без перезапуска.
+#
+# Настройки берутся из .env (или из файла, который передаёт scripts/install-docker.sh):
+#   CHAMELEON_DOMAIN      свой домен; пусто - работа по IP с самоподписанным сертификатом
+#   CHAMELEON_ACME_EMAIL  почта для Let's Encrypt (необязательно)
+#   CHAMELEON_PUBLIC      адрес сервера в ссылках клиентов: домен или IP с портом, например 203.0.113.5:443
+#   CHAMELEON_SNI         с доменом совпадает с ним; без домена - домен маскировки
+# Проще всего не заполнять их руками, а запустить scripts/install-docker.sh: он спросит домен
+# (Enter - IP этого сервера) и запишет всё сам.
+
 services:
+  nginx:
+    build: deploy/nginx
+    image: chameleon-nginx
+    container_name: chameleon-nginx
+    restart: unless-stopped
+    depends_on:
+      - chameleon
+    ports:
+      - "${CHAMELEON_PORT:-443}:443" # TCP как есть в chameleon
+      - "${CHAMELEON_HTTP_PORT:-80}:80" # Let's Encrypt и перенаправление на https
+    volumes:
+      - acme-webroot:/var/www/acme:ro
+
   chameleon:
     build: .
     image: chameleon-server
     container_name: chameleon
     restart: unless-stopped
-    ports:
-      - "${CHAMELEON_PORT:-443}:8443" # снаружи 443 (похоже на обычный HTTPS) → внутрь 8443
+    expose:
+      - "8443"
     volumes:
-      - chameleon-data:/data  # постоянный ключ сервера
+      - chameleon-data:/data  # постоянный ключ сервера и база клиентов
+      - letsencrypt:/etc/letsencrypt:ro
     environment:
       - CHAMELEON_SNI=${CHAMELEON_SNI:-www.example-cdn.com}
-      - CHAMELEON_PUBLIC=${CHAMELEON_PUBLIC:-}      # адрес сервера в ссылках клиентов, например 203.0.113.5:443
-      - CHAMELEON_DECOY=${CHAMELEON_DECOY:-}        # необязательно: сайт-прикрытие host:port без TLS, например example.com:80
+      - CHAMELEON_PUBLIC=${CHAMELEON_PUBLIC:-}
       - CHAMELEON_ALLOWLIST=${CHAMELEON_ALLOWLIST:-0}
-      # - CHAMELEON_CERT_PFX=/data/cert.pfx    # необязательно: боевой сертификат вместо самоподписанного
-      # - CHAMELEON_CERT_PASS=...
+      # Кто пришёл без ключа, видит сайт из deploy/nginx/site. Можно указать свой: host:port без TLS.
+      - CHAMELEON_DECOY=${CHAMELEON_DECOY:-nginx:8081}
+      - CHAMELEON_PROXY_PROTOCOL=1 # nginx передаёт настоящий IP клиента
+      # Пока файлов нет (нет домена или сертификат ещё не выпущен), сертификат самоподписанный.
+      - CHAMELEON_CERT_PEM=/etc/letsencrypt/live/chameleon/fullchain.pem
+      - CHAMELEON_KEY_PEM=/etc/letsencrypt/live/chameleon/privkey.pem
       # Панель: API включается токеном и наружу не публикуется, до него ходит только контейнер panel.
       - CHAMELEON_API_TOKEN=${CHAMELEON_API_TOKEN:-}
       - CHAMELEON_API_TRUST_PROXY=1
+
+  certbot:
+    image: certbot/certbot:v5.9.0
+    container_name: chameleon-certbot
+    restart: unless-stopped
+    depends_on:
+      - nginx
+    entrypoint: ["/bin/sh", "/run.sh"]
+    volumes:
+      - ./deploy/certbot/run.sh:/run.sh:ro
+      - letsencrypt:/etc/letsencrypt
+      - acme-webroot:/var/www/acme
+    environment:
+      - CHAMELEON_DOMAIN=${CHAMELEON_DOMAIN:-}
+      - CHAMELEON_ACME_EMAIL=${CHAMELEON_ACME_EMAIL:-}
+      - CHAMELEON_ACME_STAGING=${CHAMELEON_ACME_STAGING:-0} # 1 - тестовые сертификаты, без лимитов
 
   # Веб-панель: docker compose --profile panel up -d --build
   panel:
@@ -29,7 +73,9 @@ services:
     depends_on:
       - chameleon
     ports:
-      - "127.0.0.1:8080:8080" # только локально: доступ через SSH-туннель или внешний прокси с TLS
+      - "127.0.0.1:8080:8080" # только локально: доступ через SSH-туннель
 
 volumes:
   chameleon-data:
+  letsencrypt:
+  acme-webroot:

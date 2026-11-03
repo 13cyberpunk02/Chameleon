@@ -9,40 +9,70 @@
 
 ---
 
-## 1. Сервер на VPS (Docker)
+## 1. Сервер на VPS (Docker, nginx, Let's Encrypt)
 
 Нужен Docker + docker compose. Скопируйте весь проект на VPS (git clone или
-`scp`), затем из корня проекта:
+`scp`). Проще всего запустить из корня проекта установочный скрипт: он спросит домен
+(Enter - работать по IP), запишет настройки и поднимет контейнеры:
 
 ```bash
-docker compose up -d --build
-docker compose logs        # <-- здесь напечатан публичный ключ сервера
+sudo ./scripts/install-docker.sh
 ```
 
-В логах найдите строку:
+Вручную: создайте `.env` рядом с `docker-compose.yml` и запустите compose.
+
+```bash
+cat > .env <<EOF
+CHAMELEON_DOMAIN=vpn.example.com        # пусто - без домена, по IP
+CHAMELEON_ACME_EMAIL=you@example.com    # необязательно
+CHAMELEON_SNI=vpn.example.com           # с доменом - тот же домен
+CHAMELEON_PUBLIC=vpn.example.com:443    # без домена - IP_VPS:443
+CHAMELEON_ALLOWLIST=1
+CHAMELEON_API_TOKEN=$(openssl rand -hex 32)
+EOF
+docker compose --profile panel up -d --build
+docker compose logs chameleon   # <-- здесь напечатан публичный ключ сервера
+```
+
+### Как устроено
 
 ```
-СТАТИЧЕСКИЙ ПУБЛИЧНЫЙ КЛЮЧ СЕРВЕРА (передайте клиенту):
-  e518bd65a51a15db......844e1547
+интернет ─▶ nginx :443 ──(TCP как есть + PROXY)──▶ chameleon :8443 (TLS, Noise)
+              │                                        │ без ключа (браузер, зонд)
+              │                                        ▼
+              ├─ :80  Let's Encrypt, редирект на https   nginx :8081 - сайт deploy/nginx/site
+              └─ certbot: выпуск и продление сертификата в томе letsencrypt
 ```
 
-**Скопируйте этот 64-символьный hex - он нужен клиенту.** Ключ хранится в томе
-`chameleon-data`, поэтому при перезапуске контейнера он не меняется.
+- **nginx** (`deploy/nginx`) держит порты 80 и 443. 443 он не расшифровывает, а передаёт
+  Chameleon вместе с настоящим IP клиента (PROXY protocol).
+- **chameleon** сам терминирует TLS. Свой клиент дальше говорит по протоколу Chameleon,
+  всех остальных сервер отправляет на сайт-прикрытие: зонд видит обычный сайт по https с
+  настоящим сертификатом.
+- **certbot** (`deploy/certbot/run.sh`) при заданном `CHAMELEON_DOMAIN` получает сертификат
+  через проверку на порту 80 и раз в 12 часов продлевает его, если до конца меньше 30 дней.
+  Сервер перечитывает `/etc/letsencrypt/live/chameleon/*.pem` раз в минуту, перезапуск не
+  нужен. Пока сертификата нет, сертификат самоподписанный.
+- **Сайт-прикрытие** лежит в `deploy/nginx/site`. Замените файлы своими и пересоберите:
+  `docker compose up -d --build nginx`.
 
-Порт: compose пробрасывает `443 -> 8443`. Клиент подключается к `IP_VPS:443`.
-Откройте 443/tcp в фаерволе/облачной security-group.
+Ключ сервера хранится в томе `chameleon-data`, сертификат - в томе `letsencrypt`, поэтому
+при пересоздании контейнеров они не меняются. Откройте 80/tcp и 443/tcp в фаерволе и
+облачной security-group.
 
-### Опции (в `docker-compose.yml`, секция `environment`)
+### Опции (`.env`)
 
-- `CHAMELEON_SNI` - домен, под который маскируется TLS (SNI и CN самоподписанного
-  сертификата). По умолчанию `www.example-cdn.com`.
-- `CHAMELEON_DECOY=example.com:80` - включает декой-прокси: чужак/зонд без ключа
-  увидит контент этого реального сайта, а не заглушку. Рекомендуется. Сервер ходит
-  к нему без TLS, поэтому порт должен отдавать обычный HTTP.
-- `CHAMELEON_CERT_PFX` / `CHAMELEON_CERT_PASS` - боевой сертификат (.pfx) вместо
-  самоподписанного. Для максимальной незаметности используйте реальный домен и
-  реальный сертификат (Let's Encrypt -> сконвертируйте в .pfx, положите в том
-  `chameleon-data`, укажите `CHAMELEON_CERT_PFX=/data/cert.pfx`).
+- `CHAMELEON_DOMAIN` - свой домен. A-запись должна указывать на VPS, без прокси Cloudflare.
+- `CHAMELEON_ACME_EMAIL` - почта для писем Let's Encrypt. `CHAMELEON_ACME_STAGING=1` -
+  тестовые сертификаты без лимитов (браузер им не доверяет), удобно для проверки.
+- `CHAMELEON_SNI` - с доменом должен совпадать с ним. Без домена - домен, под который
+  маскируется TLS (SNI и CN самоподписанного сертификата).
+- `CHAMELEON_PORT` / `CHAMELEON_HTTP_PORT` - внешние порты nginx, по умолчанию 443 и 80.
+  Для Let's Encrypt порт 80 должен быть доступен снаружи именно как 80.
+- `CHAMELEON_DECOY=host:80` - свой сайт-прикрытие вместо встроенного. Сервер ходит к нему
+  без TLS, поэтому порт должен отдавать обычный HTTP.
+- `CHAMELEON_CERT_PFX` / `CHAMELEON_CERT_PASS` - сертификат в .pfx вместо Let's Encrypt
+  (задайте в `environment` сервиса `chameleon`).
 - `DOTNET_GCHeapHardLimit` - жёсткий лимит кучи .NET в байтах, **в hex**. По умолчанию
   сервер собран с лимитом 96 МБ (`0x6000000`) - под маленький VPS. Каждая активная
   сессия на быстром канале может держать до 16 МБ неподтверждённых данных, поэтому

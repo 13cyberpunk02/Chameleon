@@ -4,14 +4,22 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/13cyberpunk02/Chameleon/master/scripts/install-docker.sh | sudo bash
 #
+# Снаружи работает nginx (порты 80 и 443), за ним сервер Chameleon. Если у вас есть домен,
+# скрипт получит для него сертификат Let's Encrypt, дальше он продлевается сам. Без домена
+# сервер работает по своему IP. Посторонние (браузеры, зонды) видят обычный сайт из
+# deploy/nginx/site.
+#
 # Если Docker нет, скрипт поставит его сам. Повторный запуск обновляет сервер:
 # ключи, клиенты и настройки сохраняются.
 #
-#   --yes         не задавать вопросов (значения по умолчанию или из переменных ниже)
-#   --uninstall   остановить и удалить контейнеры; данные в томе Docker остаются
+#   --yes          не задавать вопросов (значения по умолчанию или из переменных ниже)
+#   --reconfigure  задать вопросы заново, например чтобы добавить или сменить домен;
+#                  ключи, клиенты и токен панели сохраняются
+#   --uninstall    остановить и удалить контейнеры; данные в томах Docker остаются
 #
-# Настройки без вопросов: CHAMELEON_ADDRESS, CHAMELEON_PORT, CHAMELEON_SNI, CHAMELEON_DECOY,
-# CHAMELEON_CLIENT_NAME; источник кода: CHAMELEON_REPO, CHAMELEON_BRANCH.
+# Настройки без вопросов: CHAMELEON_DOMAIN, CHAMELEON_ACME_EMAIL, CHAMELEON_ADDRESS,
+# CHAMELEON_PORT, CHAMELEON_SNI, CHAMELEON_DECOY, CHAMELEON_CLIENT_NAME;
+# источник кода: CHAMELEON_REPO, CHAMELEON_BRANCH.
 
 set -euo pipefail
 
@@ -23,15 +31,22 @@ ENV_FILE="$CONFIG_DIR/docker.env"
 LINK_FILE="$CONFIG_DIR/first-client.txt"
 SERVER_CONTAINER=chameleon
 PANEL_CONTAINER=chameleon-panel
+NGINX_CONTAINER=chameleon-nginx
+CERTBOT_CONTAINER=chameleon-certbot
+CERT_FILE=/etc/letsencrypt/live/chameleon/fullchain.pem
+CERT_MARKER=/etc/letsencrypt/chameleon-domain
 API_URL=http://chameleon:9090
 PANEL_PORT=8080
+HTTP_PORT=80
 MIN_MEMORY_MB=2048
 
 ASSUME_YES=0
 UNINSTALL=0
+RECONFIGURE=0
 for arg in "$@"; do
   case "$arg" in
     --yes) ASSUME_YES=1 ;;
+    --reconfigure) RECONFIGURE=1 ;;
     --uninstall) UNINSTALL=1 ;;
     *) echo "Неизвестный параметр: $arg" >&2; exit 2 ;;
   esac
@@ -53,6 +68,16 @@ ask() {
     fi
   fi
   printf -v "$var" '%s' "${answer:-$default}"
+}
+
+# Значение из прошлой установки.
+old() {
+  [ -f "$ENV_FILE" ] || return 0
+  sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1
+}
+
+is_domain() {
+  [[ "$1" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$ ]]
 }
 
 find_source_dir() {
@@ -81,10 +106,10 @@ uninstall() {
   if [ -f "$ENV_FILE" ] && [ -f "$SOURCE_DIR/docker-compose.yml" ]; then
     compose down
   else
-    docker rm -f "$SERVER_CONTAINER" "$PANEL_CONTAINER" 2>/dev/null || true
+    docker rm -f "$SERVER_CONTAINER" "$PANEL_CONTAINER" "$NGINX_CONTAINER" "$CERTBOT_CONTAINER" 2>/dev/null || true
   fi
   rm -rf "$INSTALL_DIR"
-  info "Готово. Ключи и база клиентов остались в томе chameleon_chameleon-data, настройки в $CONFIG_DIR. Полное удаление: docker volume rm chameleon_chameleon-data && rm -rf $CONFIG_DIR"
+  info "Готово. Ключи и база клиентов остались в томе chameleon_chameleon-data, сертификат - в chameleon_letsencrypt, настройки - в $CONFIG_DIR. Полное удаление: docker volume rm chameleon_chameleon-data chameleon_letsencrypt chameleon_acme-webroot && rm -rf $CONFIG_DIR"
 }
 
 ensure_tools() {
@@ -143,42 +168,114 @@ detect_address() {
     hostname -I 2>/dev/null | awk '{print $1}' || true
 }
 
-port_is_free() {
-  [ -z "$(ss -ltnH "sport = :$1" 2>/dev/null)" ]
+# Порт занят чем-то, кроме наших же контейнеров (их порты держит docker-proxy).
+port_taken() {
+  local line
+  line="$(ss -ltnpH "sport = :$1" 2>/dev/null | head -1)"
+  [ -n "$line" ] && ! printf '%s' "$line" | grep -q docker-proxy
+}
+
+require_port() {
+  if port_taken "$1"; then
+    die "Порт $1 уже занят: $(ss -ltnpH "sport = :$1" | head -1). $2"
+  fi
+}
+
+check_dns() {
+  local domain="$1" ips
+  ips="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
+  if [ -z "$ips" ]; then
+    warn "Домен $domain пока не находится в DNS. Добавьте A-запись $domain -> ${SERVER_IP:-IP сервера}. Сертификат выпустится сам, когда запись заработает: попытка раз в час."
+    return
+  fi
+  if [ -n "$SERVER_IP" ] && ! printf ' %s' "$ips" | grep -q " $SERVER_IP "; then
+    warn "Домен $domain указывает на ${ips% }, а у этого сервера адрес $SERVER_IP. Исправьте A-запись. В Cloudflare выключите проксирование (серое облако, «DNS only»): через прокси Cloudflare Chameleon не работает."
+  fi
 }
 
 configure() {
-  # При обновлении берём то, что выбрали в прошлый раз.
-  if [ -f "$ENV_FILE" ]; then
+  # При обновлении берём то, что выбрали в прошлый раз. Установки до появления nginx
+  # (без CHAMELEON_DOMAIN в файле) один раз проходят вопросы заново.
+  if [ -f "$ENV_FILE" ] && [ "$RECONFIGURE" = 0 ] && grep -q '^CHAMELEON_DOMAIN=' "$ENV_FILE"; then
     # shellcheck disable=SC1090
     . "$ENV_FILE"
     return
   fi
+  if [ -f "$ENV_FILE" ] && [ "$RECONFIGURE" = 0 ]; then
+    info "Новое в этой версии: перед сервером стоит nginx с сайтом-прикрытием, а для своего домена скрипт получит сертификат Let's Encrypt. Ключи и клиенты сохранятся."
+  fi
+
+  local old_public old_host old_domain old_sni default_address
+  old_public="$(old CHAMELEON_PUBLIC)"
+  old_host="${old_public%:*}"
+  old_domain="$(old CHAMELEON_DOMAIN)"
+  # Раньше домен можно было указать как «адрес сервера».
+  if [ -z "$old_domain" ] && ! grep -q '^CHAMELEON_DOMAIN=' "$ENV_FILE" 2>/dev/null && is_domain "$old_host"; then
+    old_domain="$old_host"
+  fi
+  SERVER_IP="$(detect_address)"
 
   info "Несколько вопросов (Enter - значение в скобках)"
-  ask CHAMELEON_ADDRESS "Адрес этого сервера (IP или домен) для клиентов" "$(detect_address)"
-  [ -n "$CHAMELEON_ADDRESS" ] || die "Не удалось определить адрес сервера. Задайте его: CHAMELEON_ADDRESS=1.2.3.4"
-  ask CHAMELEON_PORT "Порт (443 выглядит как обычный HTTPS)" 443
+  if [ -n "$old_domain" ]; then
+    ask CHAMELEON_DOMAIN "Домен сервера (введите - чтобы работать по IP)" "$old_domain"
+  else
+    ask CHAMELEON_DOMAIN "Ваш домен, если есть (Enter - работать по IP ${SERVER_IP:-сервера})" ""
+  fi
+  CHAMELEON_DOMAIN="$(printf '%s' "$CHAMELEON_DOMAIN" | tr '[:upper:]' '[:lower:]' | sed -e 's|^[a-z]*://||' -e 's|[/:].*$||' -e 's|\.$||')"
+  [ "$CHAMELEON_DOMAIN" = - ] && CHAMELEON_DOMAIN=""
+
+  if [ -n "$CHAMELEON_DOMAIN" ]; then
+    is_domain "$CHAMELEON_DOMAIN" || die "Это не похоже на домен: $CHAMELEON_DOMAIN. Нужен вид example.com или vpn.example.com, кириллический домен - в punycode (xn--...)."
+    check_dns "$CHAMELEON_DOMAIN"
+    ask CHAMELEON_ACME_EMAIL "Почта для писем Let's Encrypt о сертификате (Enter - без почты)" "$(old CHAMELEON_ACME_EMAIL)"
+    CHAMELEON_ADDRESS="$CHAMELEON_DOMAIN"
+    # С настоящим сертификатом SNI должен совпадать с доменом: иначе сразу видно подмену.
+    CHAMELEON_SNI="$CHAMELEON_DOMAIN"
+  else
+    CHAMELEON_ACME_EMAIL=""
+    default_address="$SERVER_IP"
+    if [ -n "$old_host" ] && ! is_domain "$old_host"; then default_address="$old_host"; fi
+    ask CHAMELEON_ADDRESS "IP-адрес этого сервера для клиентов" "$default_address"
+    [ -n "$CHAMELEON_ADDRESS" ] || die "Не удалось определить адрес сервера. Задайте его: CHAMELEON_ADDRESS=1.2.3.4"
+    old_sni="$(old CHAMELEON_SNI)"
+    if [ -z "$old_sni" ] || [ "$old_sni" = "$old_domain" ]; then old_sni=www.microsoft.com; fi
+    ask CHAMELEON_SNI "Домен маскировки (SNI)" "$old_sni"
+  fi
+
+  local old_port
+  old_port="$(old CHAMELEON_PORT)"
+  ask CHAMELEON_PORT "Порт (443 выглядит как обычный HTTPS)" "${old_port:-443}"
   case "$CHAMELEON_PORT" in
     '' | *[!0-9]*) die "Порт должен быть числом: $CHAMELEON_PORT" ;;
   esac
-  port_is_free "$CHAMELEON_PORT" || die "Порт $CHAMELEON_PORT уже занят: $(ss -ltnpH "sport = :$CHAMELEON_PORT" | head -1). Освободите его или выберите другой."
-  port_is_free "$PANEL_PORT" || die "Порт панели $PANEL_PORT уже занят: $(ss -ltnpH "sport = :$PANEL_PORT" | head -1). Освободите его."
-  ask CHAMELEON_SNI "Домен маскировки (SNI)" www.microsoft.com
-  ask CHAMELEON_DECOY "Сайт-прикрытие для посторонних, host:80, без TLS (Enter - простая заглушка)" ""
-  ask CHAMELEON_CLIENT_NAME "Имя первого клиента" "Мой клиент"
-  CHAMELEON_API_TOKEN="$(openssl rand -hex 32)"
+  [ "$CHAMELEON_PORT" != "$HTTP_PORT" ] || die "Порт $HTTP_PORT занят под проверки Let's Encrypt, выберите другой."
+  require_port "$CHAMELEON_PORT" "Освободите его или выберите другой."
+  require_port "$HTTP_PORT" "Он нужен nginx: для проверок Let's Encrypt и перенаправления на https. Освободите его."
+  require_port "$PANEL_PORT" "Он нужен веб-панели. Освободите его."
+
+  if [ ! -s "$LINK_FILE" ]; then ask CHAMELEON_CLIENT_NAME "Имя первого клиента" "Мой клиент"; fi
+
+  CHAMELEON_API_TOKEN="$(old CHAMELEON_API_TOKEN)"
+  [ -n "$CHAMELEON_API_TOKEN" ] || CHAMELEON_API_TOKEN="$(openssl rand -hex 32)"
+  CHAMELEON_DECOY="${CHAMELEON_DECOY:-$(old CHAMELEON_DECOY)}"
+  local allowlist
+  allowlist="$(old CHAMELEON_ALLOWLIST)"
 
   mkdir -p "$CONFIG_DIR"
-  install -m 600 /dev/null "$ENV_FILE"
-  cat >"$ENV_FILE" <<EOF
+  install -m 600 /dev/null "$ENV_FILE.new"
+  cat >"$ENV_FILE.new" <<EOF
+# Настройки Chameleon. После правки запустите установку ещё раз.
+CHAMELEON_DOMAIN=$CHAMELEON_DOMAIN
+CHAMELEON_ACME_EMAIL=$CHAMELEON_ACME_EMAIL
 CHAMELEON_PORT=$CHAMELEON_PORT
 CHAMELEON_PUBLIC=$CHAMELEON_ADDRESS:$CHAMELEON_PORT
 CHAMELEON_SNI=$CHAMELEON_SNI
+# Пусто - сайт из deploy/nginx/site. Свой сайт-прикрытие: host:port без TLS.
 CHAMELEON_DECOY=$CHAMELEON_DECOY
-CHAMELEON_ALLOWLIST=1
+CHAMELEON_ALLOWLIST=${allowlist:-1}
 CHAMELEON_API_TOKEN=$CHAMELEON_API_TOKEN
 EOF
+  mv -f "$ENV_FILE.new" "$ENV_FILE"
   # shellcheck disable=SC1090
   . "$ENV_FILE"
 }
@@ -199,7 +296,7 @@ get_source() {
 
 start_containers() {
   info "Собираю и запускаю контейнеры (при первом запуске несколько минут)"
-  compose up -d --build --quiet-pull
+  compose up -d --build --quiet-pull --remove-orphans
 
   local i
   for i in $(seq 1 30); do
@@ -208,6 +305,25 @@ start_containers() {
   done
   compose logs --tail 30 "$SERVER_CONTAINER" >&2 || true
   die "Сервер не запустился за 30 секунд, журнал выше."
+}
+
+# Сертификат выпускает контейнер certbot. Ждём его, но не дольше трёх минут: если DNS ещё
+# не обновился, certbot сам повторит попытку позже.
+wait_certificate() {
+  CERT_OK=0
+  [ -n "$CHAMELEON_DOMAIN" ] || return 0
+  info "Получаю сертификат Let's Encrypt для $CHAMELEON_DOMAIN"
+  local i
+  for i in $(seq 1 90); do
+    if docker exec "$CERTBOT_CONTAINER" test -s "$CERT_FILE" 2>/dev/null &&
+      [ "$(docker exec "$CERTBOT_CONTAINER" cat "$CERT_MARKER" 2>/dev/null)" = "$CHAMELEON_DOMAIN" ]; then
+      CERT_OK=1
+      return 0
+    fi
+    sleep 2
+  done
+  docker logs --tail 15 "$CERTBOT_CONTAINER" >&2 || true
+  warn "Сертификат пока не получен, журнал выше. Обычно причина в DNS: $CHAMELEON_DOMAIN должен указывать на ${SERVER_IP:-этот сервер}, а порт $HTTP_PORT должен быть открыт. Certbot повторяет попытку раз в час, до тех пор сервер работает с самоподписанным сертификатом."
 }
 
 # Порт API наружу не опубликован: обращаемся к нему из контейнера панели.
@@ -222,7 +338,8 @@ api_post() {
 
 open_firewall() {
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    info "Открываю порт $CHAMELEON_PORT в ufw"
+    info "Открываю порты $HTTP_PORT и $CHAMELEON_PORT в ufw"
+    ufw allow "$HTTP_PORT/tcp" >/dev/null
     ufw allow "$CHAMELEON_PORT/tcp" >/dev/null
   fi
 }
@@ -245,7 +362,22 @@ create_first_client() {
 }
 
 print_summary() {
+  local host="${CHAMELEON_PUBLIC%:*}" port="${CHAMELEON_PUBLIC##*:}" site
+  site="https://$host"
+  [ "$port" = 443 ] || site="$site:$port"
+
   printf '\n\033[1;32m✔ Сервер Chameleon работает на %s\033[0m\n' "$CHAMELEON_PUBLIC"
+  if [ -n "${CHAMELEON_DOMAIN:-}" ]; then
+    if [ "${CERT_OK:-0}" = 1 ]; then
+      printf 'Сертификат Let'"'"'s Encrypt для %s получен и будет продлеваться сам. Сервер подхватит его в течение минуты.\n' "$CHAMELEON_DOMAIN"
+    else
+      printf 'Сертификат для %s ещё не получен: см. предупреждение выше.\n' "$CHAMELEON_DOMAIN"
+    fi
+  else
+    printf 'Домен не указан: сертификат самоподписанный. Добавить домен: запустите установку с --reconfigure.\n'
+  fi
+  printf 'Сайт-прикрытие для посторонних: %s\n' "$site"
+
   if [ -s "$LINK_FILE" ]; then
     printf '\nСсылка для первого клиента. В ней личный ключ: не публикуйте её.\n\n%s\n\n' "$(cat "$LINK_FILE")"
     command -v qrencode >/dev/null && qrencode -t ANSIUTF8 "$(cat "$LINK_FILE")" || true
@@ -254,14 +386,15 @@ print_summary() {
   cat <<EOF
 
 Веб-панель. Выполните на своём компьютере и оставьте окно открытым:
-  ssh -L $PANEL_PORT:127.0.0.1:$PANEL_PORT root@${CHAMELEON_PUBLIC%:*}
+  ssh -L $PANEL_PORT:127.0.0.1:$PANEL_PORT root@${SERVER_IP:-$host}
 Затем откройте http://127.0.0.1:$PANEL_PORT и введите токен:
   $CHAMELEON_API_TOKEN
 
-Проверьте, что порт ${CHAMELEON_PUBLIC##*:} открыт у хостера, если клиент не подключается.
-Журнал сервера: docker logs -f $SERVER_CONTAINER
-Перезапуск:     docker restart $SERVER_CONTAINER
-Настройки:      $ENV_FILE
+Если клиент не подключается, проверьте, что порты $HTTP_PORT и $port открыты у хостера.
+Журнал сервера:  docker logs -f $SERVER_CONTAINER
+Сертификат:      docker logs $CERTBOT_CONTAINER
+Перезапуск:      docker restart $SERVER_CONTAINER
+Настройки:       $ENV_FILE
 EOF
 }
 
@@ -275,10 +408,13 @@ main() {
   ensure_tools
   ensure_docker
   ensure_memory
+  SERVER_IP="${SERVER_IP:-}"
   configure
+  [ -n "$SERVER_IP" ] || SERVER_IP="$(detect_address)"
   get_source
   start_containers
   open_firewall
+  wait_certificate
   create_first_client
   print_summary
 }

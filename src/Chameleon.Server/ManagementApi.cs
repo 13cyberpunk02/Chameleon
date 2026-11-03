@@ -31,7 +31,7 @@ public sealed class ManagementApi : IDisposable
     private readonly string _serverPublicKey;
     private readonly string _sni;
     private readonly string _publicAddr;
-    private readonly bool _ownCertificate;
+    private readonly Func<bool> _ownCertificate;
     private readonly bool _hasDecoy;
     private readonly DateTime _startedUtc = DateTime.UtcNow;
     private readonly CancellationTokenSource _cts = new();
@@ -52,7 +52,7 @@ public sealed class ManagementApi : IDisposable
     private const int ShortSessionMinCount = 3;
 
     public ManagementApi(string prefix, string token, ChameleonServer server, ServerEventLog events,
-        SqliteStore store, string serverPublicKey, string sni, string publicAddr, bool ownCertificate, bool hasDecoy,
+        SqliteStore store, string serverPublicKey, string sni, string publicAddr, Func<bool> ownCertificate, bool hasDecoy,
         bool trustProxy = false)
     {
         _ownCertificate = ownCertificate;
@@ -317,7 +317,7 @@ public sealed class ManagementApi : IDisposable
         var warnings = new List<object>();
         void Warn(string code, string text) => warnings.Add(new { code, text });
 
-        if (!_ownCertificate)
+        if (!_ownCertificate())
             Warn("self-signed", "Самоподписанный сертификат: при проверке он выдаёт, что это не обычный сайт. " +
                                 "Задайте CHAMELEON_CERT_PEM и CHAMELEON_KEY_PEM или CHAMELEON_CERT_PFX.");
         if (!_hasDecoy)

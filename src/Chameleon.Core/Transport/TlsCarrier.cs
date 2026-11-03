@@ -60,7 +60,13 @@ public static class TlsCarrier
         };
 
     /// <summary>Серверная несущая: предъявляет сертификат и терминирует TLS.</summary>
-    public static CarrierWrapper Server(X509Certificate2 certificate)
+    public static CarrierWrapper Server(X509Certificate2 certificate) => Server(() => certificate);
+
+    /// <summary>
+    /// Серверная несущая с меняющимся сертификатом: <paramref name="certificate"/> вызывается
+    /// на каждое соединение, поэтому продлённый сертификат подхватывается без перезапуска.
+    /// </summary>
+    public static CarrierWrapper Server(Func<X509Certificate2> certificate)
         => async (socket, cancellationToken) =>
         {
             var network = new NetworkStream(socket, ownsSocket: true);
@@ -68,7 +74,7 @@ public static class TlsCarrier
 
             var options = new SslServerAuthenticationOptions
             {
-                ServerCertificate = certificate,
+                ServerCertificate = certificate(),
                 ApplicationProtocols = ServerAlpn,
                 EnabledSslProtocols = SslProtocols.Tls13 | SslProtocols.Tls12,
             };
