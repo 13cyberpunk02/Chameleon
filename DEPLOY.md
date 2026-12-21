@@ -177,6 +177,14 @@ services:
 
 Адрес `127.0.0.1` в конфиге sing-box/xray внутри контейнера указывает на сам контейнер, а
 не на сервер: переносите конфиг с заменой `handshake` (`dest` у xray) на `nginx:8444`.
+Имя `nginx` знает только DNS Docker. Если в sing-box задан свой DNS (DoH и т.п.), укажите
+для этого подключения системный, иначе Reality получит NXDOMAIN:
+
+```json
+"dns": { "servers": [ ...ваши серверы..., { "type": "local", "tag": "local" } ] },
+...
+"handshake": { "server": "nginx", "server_port": 8444, "domain_resolver": "local" }
+```
 Скрипт установки после запуска проверяет, что nginx доходит до каждой цели маршрутов, и
 предупреждает о такой ссылке. `CHAMELEON_DECOY` - это адрес `host:port`, а не папка сайта:
 папку задаёт `CHAMELEON_SITE_DIR`.

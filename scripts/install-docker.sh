@@ -432,6 +432,11 @@ check_routes() {
   if [ -d "$CONFIG_DIR" ] && grep -rqsE '"(server|dest|target)"[[:space:]]*:[[:space:]]*"127\.0\.0\.1(:[0-9]+)?"' "$CONFIG_DIR"; then
     warn "В конфигурации в $CONFIG_DIR Reality ссылается на 127.0.0.1: внутри контейнера там ничего нет. Для сайта на nginx укажите \"server\": \"nginx\", \"server_port\": 8444 (xray: \"dest\": \"nginx:8444\")."
   fi
+  # sing-box со своим DNS (DoH и т.п.) ищет имя nginx снаружи и получает NXDOMAIN.
+  if grep -rqsE '"server"[[:space:]]*:[[:space:]]*"nginx"' "$CONFIG_DIR" && grep -rqs '"dns"' "$CONFIG_DIR" &&
+    ! grep -rqsE '"domain_resolver"[[:space:]]*:[[:space:]]*"local"' "$CONFIG_DIR"; then
+    warn "У sing-box свой DNS, а имя nginx знает только DNS Docker: Reality получит NXDOMAIN. Добавьте в dns.servers {\"type\": \"local\", \"tag\": \"local\"} и в handshake \"domain_resolver\": \"local\"."
+  fi
 }
 
 # Порт API наружу не опубликован: обращаемся к нему из контейнера панели.
