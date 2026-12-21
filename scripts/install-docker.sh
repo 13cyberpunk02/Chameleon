@@ -407,6 +407,33 @@ wait_certificate() {
   warn "Сертификат пока не получен, журнал выше. Обычно причина в DNS: $CHAMELEON_DOMAIN должен указывать на ${SERVER_IP:-этот сервер}, а порт $HTTP_PORT должен быть открыт. Certbot повторяет попытку раз в час, до тех пор сервер работает с самоподписанным сертификатом."
 }
 
+# Соседи на 443: доходит ли nginx до каждой цели маршрутов. Недоступная цель - это
+# неработающий sing-box/xray у всех его клиентов, поэтому говорим об этом сразу.
+check_routes() {
+  [ -n "${CHAMELEON_SNI_ROUTES:-}" ] || return 0
+  info "Проверяю маршруты по SNI"
+  docker logs "$NGINX_CONTAINER" 2>&1 | sed -n 's/^sni-routes: /  /p' | tail -n 20
+  local route target host port i ok
+  for route in $(printf '%s' "$CHAMELEON_SNI_ROUTES" | tr ',' ' '); do
+    target="${route#*=}"
+    case "$target" in chameleon | site | *=*) continue ;; esac
+    host="${target%:*}"
+    port="${target##*:}"
+    ok=0
+    for i in $(seq 1 15); do
+      if docker exec "$NGINX_CONTAINER" nc -z -w 2 "$host" "$port" >/dev/null 2>&1; then ok=1; break; fi
+      sleep 2
+    done
+    if [ "$ok" = 0 ]; then
+      warn "nginx не может подключиться к $target (маршрут $route). Проверьте, что контейнер $host запущен (docker ps, docker logs $host) и описан в $OVERRIDE_FILE."
+    fi
+  done
+  # Частая ошибка при переносе sing-box/xray в Docker: Reality всё ещё смотрит на старый адрес сайта.
+  if [ -d "$CONFIG_DIR" ] && grep -rqsE '"(server|dest|target)"[[:space:]]*:[[:space:]]*"127\.0\.0\.1(:[0-9]+)?"' "$CONFIG_DIR"; then
+    warn "В конфигурации в $CONFIG_DIR Reality ссылается на 127.0.0.1: внутри контейнера там ничего нет. Для сайта на nginx укажите \"server\": \"nginx\", \"server_port\": 8444 (xray: \"dest\": \"nginx:8444\")."
+  fi
+}
+
 # Порт API наружу не опубликован: обращаемся к нему из контейнера панели.
 api_get() {
   docker exec "$PANEL_CONTAINER" wget -qO- --header="Authorization: Bearer $CHAMELEON_API_TOKEN" "$API_URL$1"
@@ -497,6 +524,7 @@ main() {
   start_containers
   open_firewall
   wait_certificate
+  check_routes
   create_first_client
   print_summary
 }

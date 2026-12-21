@@ -29,7 +29,7 @@ var certPfx = Environment.GetEnvironmentVariable("CHAMELEON_CERT_PFX");
 var certPass = Environment.GetEnvironmentVariable("CHAMELEON_CERT_PASS");
 var certPem = Environment.GetEnvironmentVariable("CHAMELEON_CERT_PEM");
 var keyPem = Environment.GetEnvironmentVariable("CHAMELEON_KEY_PEM");
-var decoy = Environment.GetEnvironmentVariable("CHAMELEON_DECOY") is { Length: > 0 } decoyValue ? decoyValue : null;
+var decoy = Environment.GetEnvironmentVariable("CHAMELEON_DECOY")?.Trim() is { Length: > 0 } decoyValue ? decoyValue : null;
 var proxyProtocol = Env("CHAMELEON_PROXY_PROTOCOL", "0") is "1" or "true";
 var allowlist = Env("CHAMELEON_ALLOWLIST", "0") is "1" or "true";
 var clientsFile = Env("CHAMELEON_CLIENTS_FILE", "/data/clients.json");
@@ -135,7 +135,7 @@ enforcement.Dispose();
 store.Dispose();
 
 static string Env(string name, string fallback) =>
-    Environment.GetEnvironmentVariable(name) is { Length: > 0 } v ? v : fallback;
+    Environment.GetEnvironmentVariable(name)?.Trim() is { Length: > 0 } v ? v : fallback;
 
 static KeyPair LoadOrCreateKey(string path)
 {
@@ -162,10 +162,27 @@ static IPEndPoint ParseListen(string s)
     return new IPEndPoint(ip, port);
 }
 
-static DnsEndPoint ParseDecoy(string s)
+// Сайт-декой: host:port без TLS, без порта - 80. Неверное значение не роняет сервер:
+// он пишет, что не так, и показывает зондам встроенную страницу.
+static DnsEndPoint? ParseDecoy(string s)
 {
+    var host = s;
+    var port = 80;
     var i = s.LastIndexOf(':');
-    return new DnsEndPoint(s[..i], int.Parse(s[(i + 1)..]));
+    if (i >= 0 && s.IndexOf(']') < i) // не путаем с двоеточиями внутри [IPv6]
+    {
+        host = s[..i];
+        if (!int.TryParse(s[(i + 1)..], out port) || port is < 1 or > 65535) host = "";
+    }
+    host = host.Trim('[', ']');
+
+    if (host.Length == 0 || host.Contains('/') || Uri.CheckHostName(host) == UriHostNameType.Unknown)
+    {
+        Console.WriteLine($"decoy  : «{s}» - не адрес сайта. Нужно host:port без TLS, например nginx:8081; " +
+                          "зонды видят встроенную страницу");
+        return null;
+    }
+    return new DnsEndPoint(host, port);
 }
 
 static string BuildLink(string publicAddr, string keyHex, string sni, string name)

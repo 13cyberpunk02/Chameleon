@@ -42,6 +42,7 @@ services:
       - CHAMELEON_PORT=${CHAMELEON_PORT:-443} # куда перенаправлять с http
       - CHAMELEON_SNI_ROUTES=${CHAMELEON_SNI_ROUTES:-}
       - CHAMELEON_SNI_DEFAULT=${CHAMELEON_SNI_DEFAULT:-chameleon}
+      - CHAMELEON_EXTRA_DOMAINS=${CHAMELEON_EXTRA_DOMAINS:-} # имя временного сертификата сайта
     logging: *logging
 
   chameleon:
