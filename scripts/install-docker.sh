@@ -16,10 +16,16 @@
 #   --reconfigure  задать вопросы заново, например чтобы добавить или сменить домен;
 #                  ключи, клиенты и токен панели сохраняются
 #   --uninstall    остановить и удалить контейнеры; данные в томах Docker остаются
+#   --no-build     не собирать образы на сервере, а взять уже загруженные (docker load):
+#                  сборка требует ~4 ГБ на диске, готовые образы - около 0,5 ГБ
 #
 # Настройки без вопросов: CHAMELEON_DOMAIN, CHAMELEON_ACME_EMAIL, CHAMELEON_ADDRESS,
 # CHAMELEON_PORT, CHAMELEON_SNI, CHAMELEON_DECOY, CHAMELEON_CLIENT_NAME;
 # источник кода: CHAMELEON_REPO, CHAMELEON_BRANCH.
+#
+# Соседи на том же 443 (sing-box, xray, сайт на своём домене): CHAMELEON_SNI_ROUTES,
+# CHAMELEON_SNI_DEFAULT, CHAMELEON_EXTRA_DOMAINS, CHAMELEON_SITE_DIR в /etc/chameleon/docker.env
+# и свои контейнеры в /etc/chameleon/docker-compose.override.yml. Подробно в DEPLOY.md.
 
 set -euo pipefail
 
@@ -28,6 +34,7 @@ BRANCH="${CHAMELEON_BRANCH:-master}"
 INSTALL_DIR=/opt/chameleon
 CONFIG_DIR=/etc/chameleon
 ENV_FILE="$CONFIG_DIR/docker.env"
+OVERRIDE_FILE="$CONFIG_DIR/docker-compose.override.yml"
 LINK_FILE="$CONFIG_DIR/first-client.txt"
 SERVER_CONTAINER=chameleon
 PANEL_CONTAINER=chameleon-panel
@@ -39,13 +46,19 @@ API_URL=http://chameleon:9090
 PANEL_PORT=8080
 HTTP_PORT=80
 MIN_MEMORY_MB=2048
+BUILD_DISK_MB=4096   # SDK .NET, Node.js и слои сборки
+RUN_DISK_MB=1024     # готовые образы
+SWAP_MB=2048
+IMAGES=(chameleon-server chameleon-nginx chameleon-panel)
 
 ASSUME_YES=0
 UNINSTALL=0
 RECONFIGURE=0
+NO_BUILD=0
 for arg in "$@"; do
   case "$arg" in
     --yes) ASSUME_YES=1 ;;
+    --no-build) NO_BUILD=1 ;;
     --reconfigure) RECONFIGURE=1 ;;
     --uninstall) UNINSTALL=1 ;;
     *) echo "Неизвестный параметр: $arg" >&2; exit 2 ;;
@@ -96,8 +109,11 @@ find_source_dir() {
 }
 
 compose() {
+  local files=(-f "$SOURCE_DIR/docker-compose.yml")
+  # Свои контейнеры (sing-box, xray) живут вне репозитория: обновление их не трогает.
+  [ -f "$OVERRIDE_FILE" ] && files+=(-f "$OVERRIDE_FILE")
   docker compose --project-name chameleon --project-directory "$SOURCE_DIR" \
-    -f "$SOURCE_DIR/docker-compose.yml" --env-file "$ENV_FILE" --profile panel "$@"
+    "${files[@]}" --env-file "$ENV_FILE" --profile panel "$@"
 }
 
 uninstall() {
@@ -152,11 +168,36 @@ ensure_docker() {
   docker compose version >/dev/null 2>&1 || die "Нет плагина docker compose. Установите его: https://docs.docker.com/compose/install/linux/"
 }
 
+free_disk_mb() {
+  local dir=/var/lib/docker
+  [ -d "$dir" ] || dir=/
+  df -Pm "$dir" | awk 'NR == 2 {print $4}'
+}
+
+# Проверяем место заранее: иначе сборка падает на середине с «No space left on device».
+ensure_disk() {
+  local need_mb=$BUILD_DISK_MB avail_mb
+  [ "$NO_BUILD" = 1 ] && need_mb=$RUN_DISK_MB
+  avail_mb="$(free_disk_mb)"
+  [ "$avail_mb" -ge "$need_mb" ] && return
+  df -h / >&2
+  if [ "$NO_BUILD" = 1 ]; then
+    die "На диске свободно ${avail_mb} МБ, нужно хотя бы ${need_mb} МБ. Освободите место: apt-get clean, journalctl --vacuum-size=100M, docker system prune."
+  fi
+  die "На диске свободно ${avail_mb} МБ, а сборке нужно около ${need_mb} МБ. Освободите место (apt-get clean, journalctl --vacuum-size=100M, docker system prune) или соберите образы на своём компьютере и запустите установку с --no-build: см. DEPLOY.md, «Мало места на диске»."
+}
+
 # Сборка требует больше памяти, чем есть на маленьком VPS: без подкачки её убьёт OOM killer.
 ensure_memory() {
   local total_mb file=/swapfile
+  [ "$NO_BUILD" = 0 ] || return 0 # без сборки хватает обычной памяти
   total_mb=$(free -m | awk '/^Mem:/ {m=$2} /^Swap:/ {s=$2} END {print m+s}')
   if [ "$total_mb" -ge "$MIN_MEMORY_MB" ] || [ -e "$file" ]; then return; fi
+  # Подкачка сама занимает диск: не отнимаем место, нужное сборке.
+  if [ "$(free_disk_mb)" -lt $((BUILD_DISK_MB + SWAP_MB)) ]; then
+    warn "Памяти мало (${total_mb} МБ), а на подкачку не хватает места на диске. Сборка может упасть; надёжнее собрать образы на своём компьютере и запустить установку с --no-build."
+    return
+  fi
   info "Памяти мало (${total_mb} МБ): создаю файл подкачки 2 ГБ"
   if fallocate -l 2G "$file" 2>/dev/null || dd if=/dev/zero of="$file" bs=1M count=2048 status=none; then
     chmod 600 "$file"
@@ -276,6 +317,11 @@ configure() {
   CHAMELEON_DECOY="${CHAMELEON_DECOY:-$(old CHAMELEON_DECOY)}"
   local allowlist
   allowlist="$(old CHAMELEON_ALLOWLIST)"
+  # Соседи на 443 задаются руками в этом файле: --reconfigure их не теряет.
+  CHAMELEON_SNI_ROUTES="${CHAMELEON_SNI_ROUTES:-$(old CHAMELEON_SNI_ROUTES)}"
+  CHAMELEON_SNI_DEFAULT="${CHAMELEON_SNI_DEFAULT:-$(old CHAMELEON_SNI_DEFAULT)}"
+  CHAMELEON_EXTRA_DOMAINS="${CHAMELEON_EXTRA_DOMAINS:-$(old CHAMELEON_EXTRA_DOMAINS)}"
+  CHAMELEON_SITE_DIR="${CHAMELEON_SITE_DIR:-$(old CHAMELEON_SITE_DIR)}"
 
   mkdir -p "$CONFIG_DIR"
   install -m 600 /dev/null "$ENV_FILE.new"
@@ -290,6 +336,15 @@ CHAMELEON_SNI=$CHAMELEON_SNI
 CHAMELEON_DECOY=$CHAMELEON_DECOY
 CHAMELEON_ALLOWLIST=${allowlist:-1}
 CHAMELEON_API_TOKEN=$CHAMELEON_API_TOKEN
+# Соседи на 443, см. DEPLOY.md. Значения через запятую без пробелов.
+# Маршруты по SNI: домен=цель, цель - chameleon, site или контейнер:порт (sing-box:443).
+CHAMELEON_SNI_ROUTES=$CHAMELEON_SNI_ROUTES
+# Куда остальные имена и подключения без SNI (пусто - chameleon).
+CHAMELEON_SNI_DEFAULT=$CHAMELEON_SNI_DEFAULT
+# Домены сайта на nginx (цель site, сайт для Reality): certbot выпустит им сертификаты.
+CHAMELEON_EXTRA_DOMAINS=$CHAMELEON_EXTRA_DOMAINS
+# Свой каталог сайта-прикрытия (пусто - deploy/nginx/site).
+CHAMELEON_SITE_DIR=$CHAMELEON_SITE_DIR
 EOF
   mv -f "$ENV_FILE.new" "$ENV_FILE"
   # shellcheck disable=SC1090
@@ -312,9 +367,15 @@ get_source() {
 
 start_containers() {
   info "Собираю и запускаю контейнеры (при первом запуске несколько минут)"
-  # --pull: свежие базовые образы, то есть исправления безопасности .NET, nginx и Alpine.
-  compose build --pull --quiet
-  compose up -d --quiet-pull --remove-orphans
+  if [ "$NO_BUILD" = 1 ]; then
+    docker image inspect "${IMAGES[@]}" >/dev/null 2>&1 ||
+      die "Нет готовых образов ${IMAGES[*]}. Загрузите их (docker load -i chameleon-images.tar) или запустите установку без --no-build."
+    compose up -d --no-build --quiet-pull --remove-orphans
+  else
+    # --pull: свежие базовые образы, то есть исправления безопасности .NET, nginx и Alpine.
+    compose build --pull --quiet
+    compose up -d --quiet-pull --remove-orphans
+  fi
   # Старые образы после каждого обновления остаются и копятся на маленьком диске VPS.
   docker image prune -f >/dev/null 2>&1 || true
 
@@ -427,6 +488,7 @@ main() {
   find_source_dir
   ensure_tools
   ensure_docker
+  ensure_disk
   ensure_memory
   SERVER_IP="${SERVER_IP:-}"
   configure

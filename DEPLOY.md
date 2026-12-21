@@ -131,6 +131,75 @@ location / {
 `CHAMELEON_API_TRUST_PROXY=1` включайте только если API доступен лишь через ваш прокси:
 сервер начинает верить заголовкам `X-Real-IP` и `X-Forwarded-Proto`.
 
+### Соседи на том же 443: sing-box, xray, сайт на своём домене
+
+nginx читает имя домена (SNI) из первого пакета TLS, не расшифровывая его, и по нему
+отправляет подключение нужному сервису. Например, `s1.example.com` уходит в sing-box,
+`vpn.example.com` - в Chameleon, а снаружи открыт только 443.
+
+```
+:443 nginx ─┬─ vpn.example.com, всё прочее ─▶ chameleon (с PROXY-заголовком: настоящий IP)
+            ├─ s1.example.com ─▶ sing-box:443 (заголовок снимается: sing-box его не ждёт)
+            └─ site.example.com ─▶ сайт nginx по https (:8444)
+```
+
+Настройки - в `/etc/chameleon/docker.env` (значения через запятую без пробелов):
+
+```bash
+CHAMELEON_DOMAIN=vpn.example.com                    # домен Chameleon, как обычно
+CHAMELEON_SNI_ROUTES=s1.example.com=sing-box:443    # домен=цель; цель: chameleon, site, контейнер:порт
+CHAMELEON_SNI_DEFAULT=                              # куда остальные имена (пусто - chameleon)
+CHAMELEON_EXTRA_DOMAINS=s1.example.com              # сертификаты сайта на nginx (site, Reality)
+CHAMELEON_SITE_DIR=/etc/chameleon/site              # свой сайт (пусто - deploy/nginx/site)
+```
+
+Свои контейнеры описываются в `/etc/chameleon/docker-compose.override.yml`. Скрипт
+установки подключает этот файл сам, обновление его не трогает:
+
+```yaml
+services:
+  sing-box:
+    image: ghcr.io/sagernet/sing-box:latest
+    container_name: sing-box
+    restart: unless-stopped
+    command: ["-D", "/var/lib/sing-box", "-C", "/etc/sing-box/", "run"]
+    volumes:
+      - /etc/chameleon/sing-box:/etc/sing-box:ro
+```
+
+Наружу sing-box порты не публикует: до него ходит только nginx. Для **Reality** настоящим
+сайтом служит nginx: `"handshake": { "server": "nginx", "server_port": 8444 }`, а домен из
+`server_name` впишите в `CHAMELEON_EXTRA_DOMAINS` - certbot выпустит для него сертификат,
+и зонд увидит обычный сайт с настоящим сертификатом. Если Reality настроен на чужой сайт
+(например, `www.microsoft.com`), в маршруте указывается это чужое имя.
+
+xray подключается так же. Он умеет принимать PROXY-заголовок
+(`"sockopt": { "acceptProxyProtocol": true }`), но маршрут всё равно снимает заголовок:
+включать это в xray не нужно.
+
+Проверка: `echo | openssl s_client -connect IP:443 -servername ДОМЕН | grep subject` для
+каждого домена. Журнал маршрутов: `docker logs chameleon-nginx | grep sni-routes`.
+
+### Мало места на диске
+
+Сборка образов на сервере требует около 4 ГБ свободного места: скрипт проверяет это
+заранее. Если места меньше, соберите образы на своём компьютере (нужен Docker) и перенесите
+готовые, это около 0,5 ГБ:
+
+```bash
+# на компьютере, в корне репозитория
+docker compose --profile panel build
+docker save chameleon-server chameleon-nginx chameleon-panel -o chameleon-images.tar
+scp chameleon-images.tar root@IP_VPS:/root/
+
+# на VPS
+docker load -i /root/chameleon-images.tar && rm /root/chameleon-images.tar
+curl -fsSL https://raw.githubusercontent.com/13cyberpunk02/Chameleon/master/scripts/install-docker.sh | sudo bash -s -- --no-build
+```
+
+Образы собираются под процессор компьютера: для VPS на ARM добавьте
+`DOCKER_DEFAULT_PLATFORM=linux/arm64` перед `docker compose build`.
+
 ---
 
 ## 2. Клиент на Windows 10

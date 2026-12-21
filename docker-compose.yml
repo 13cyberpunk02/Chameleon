@@ -6,6 +6,13 @@
 #   CHAMELEON_ACME_EMAIL  почта для Let's Encrypt (необязательно)
 #   CHAMELEON_PUBLIC      адрес сервера в ссылках клиентов: домен или IP с портом, например 203.0.113.5:443
 #   CHAMELEON_SNI         с доменом совпадает с ним; без домена - домен маскировки
+# Соседи на том же 443 (sing-box, xray, сайт на своём домене), подробно в DEPLOY.md:
+#   CHAMELEON_SNI_ROUTES     домен=цель через запятую: s1.example.com=sing-box:443,site.example.com=site
+#   CHAMELEON_SNI_DEFAULT    куда остальные имена (по умолчанию chameleon)
+#   CHAMELEON_EXTRA_DOMAINS  домены, для которых certbot выпускает сертификаты сайта на nginx
+#   CHAMELEON_SITE_DIR       свой каталог сайта-прикрытия вместо deploy/nginx/site
+# Свои контейнеры (sing-box, xray) - в /etc/chameleon/docker-compose.override.yml, его
+# подключает scripts/install-docker.sh.
 # Проще всего не заполнять их руками, а запустить scripts/install-docker.sh: он спросит домен
 # (Enter - IP этого сервера) и запишет всё сам.
 
@@ -29,8 +36,12 @@ services:
       - "${CHAMELEON_HTTP_PORT:-80}:80" # Let's Encrypt и перенаправление на https
     volumes:
       - acme-webroot:/var/www/acme:ro
+      - nginx-certs:/etc/nginx/certs:ro
+      - ${CHAMELEON_SITE_DIR:-./deploy/nginx/site}:/usr/share/nginx/site:ro
     environment:
       - CHAMELEON_PORT=${CHAMELEON_PORT:-443} # куда перенаправлять с http
+      - CHAMELEON_SNI_ROUTES=${CHAMELEON_SNI_ROUTES:-}
+      - CHAMELEON_SNI_DEFAULT=${CHAMELEON_SNI_DEFAULT:-chameleon}
     logging: *logging
 
   chameleon:
@@ -69,8 +80,10 @@ services:
       - ./deploy/certbot/run.sh:/run.sh:ro
       - letsencrypt:/etc/letsencrypt
       - acme-webroot:/var/www/acme
+      - nginx-certs:/nginx-certs
     environment:
       - CHAMELEON_DOMAIN=${CHAMELEON_DOMAIN:-}
+      - CHAMELEON_EXTRA_DOMAINS=${CHAMELEON_EXTRA_DOMAINS:-}
       - CHAMELEON_ACME_EMAIL=${CHAMELEON_ACME_EMAIL:-}
       - CHAMELEON_ACME_STAGING=${CHAMELEON_ACME_STAGING:-0} # 1 - тестовые сертификаты, без лимитов
     logging: *logging
@@ -92,3 +105,4 @@ volumes:
   chameleon-data:
   letsencrypt:
   acme-webroot:
+  nginx-certs:
