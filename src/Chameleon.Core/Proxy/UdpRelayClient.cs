@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
@@ -22,8 +23,17 @@ public static class UdpRelayClient
         var fromTunnel = UdpDatagram.ReadLoopAsync(stream.Input, async (src, payload, c) =>
         {
             if (appEndpoint is null) return;
-            byte[] dgram = BuildSocksUdp(src, payload);
-            await udpSocket.SendToAsync(dgram, SocketFlags.None, appEndpoint, c).ConfigureAwait(false);
+            byte[] dgram = ArrayPool<byte>.Shared.Rent(SocksUdpSize(src, payload));
+            try
+            {
+                int length = BuildSocksUdp(src, payload, dgram);
+                await udpSocket.SendToAsync(dgram.AsMemory(0, length), SocketFlags.None, appEndpoint, c)
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(dgram);
+            }
         }, ct);
 
         var fromApp = Task.Run(async () =>
@@ -122,10 +132,15 @@ public static class UdpRelayClient
         return true;
     }
 
-    private static byte[] BuildSocksUdp(UdpTarget src, byte[] payload)
+    private static int SocksUdpSize(UdpTarget src, byte[] payload)
     {
         int addrLen = src.AddressType == UdpTarget.Domain ? 1 + src.Address.Length : src.Address.Length;
-        byte[] d = new byte[3 + 1 + addrLen + 2 + payload.Length];
+        return 3 + 1 + addrLen + 2 + payload.Length;
+    }
+
+    /// <summary>Собирает SOCKS5 UDP-датаграмму в <paramref name="d"/>, возвращает её длину.</summary>
+    private static int BuildSocksUdp(UdpTarget src, byte[] payload, byte[] d)
+    {
         d[0] = 0;
         d[1] = 0;
         d[2] = 0; // RSV, FRAG
@@ -138,6 +153,6 @@ public static class UdpRelayClient
         BinaryPrimitives.WriteUInt16BigEndian(d.AsSpan(p), src.Port);
         p += 2;
         payload.CopyTo(d.AsSpan(p));
-        return d;
+        return p + payload.Length;
     }
 }

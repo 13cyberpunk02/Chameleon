@@ -18,6 +18,11 @@ public static class UdpRelayServer
         var recvTasks = new List<Task>();
         var writeLock = new SemaphoreSlim(1, 1);
 
+        // Кэш DNS на время жизни UDP-потока. Раньше доменная цель резолвилась на КАЖДУЮ
+        // датаграмму: для QUIC/игр/звонков это лишний DNS-запрос и задержка на каждый пакет.
+        // Обработчик вызывается последовательно - замок не нужен.
+        var dnsCache = new Dictionary<string, (IPAddress Address, long ExpiresTicks)>(StringComparer.Ordinal);
+
         try
         {
             await UdpDatagram.ReadLoopAsync(stream.Input, async (target, payload, c) =>
@@ -25,7 +30,9 @@ public static class UdpRelayServer
                 IPEndPoint dst;
                 try
                 {
-                    dst = await target.ResolveAsync(c).ConfigureAwait(false);
+                    dst = target.AddressType == UdpTarget.Domain
+                        ? await ResolveCachedAsync(dnsCache, target, c).ConfigureAwait(false)
+                        : await target.ResolveAsync(c).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -71,6 +78,37 @@ public static class UdpRelayServer
         }
     }
 
+    private const int DnsTtlMs = 60_000;
+    private const int MaxDnsEntries = 256;
+
+    private static async ValueTask<IPEndPoint> ResolveCachedAsync(
+        Dictionary<string, (IPAddress Address, long ExpiresTicks)> cache, UdpTarget target, CancellationToken ct)
+    {
+        string host = target.HostString;
+        long now = Environment.TickCount64;
+        if (!cache.TryGetValue(host, out var entry) || entry.ExpiresTicks < now)
+        {
+            IPAddress[] addresses = await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+            if (addresses.Length == 0) throw new SocketException((int)SocketError.HostNotFound);
+            if (cache.Count >= MaxDnsEntries) cache.Clear();
+
+            // IPv4, если есть: первым часто приходит IPv6, а на многих VPS у него нет маршрута -
+            // датаграммы уходили в никуда (TCP-путь перебирает адреса сам, UDP - нет).
+            IPAddress chosen = addresses[0];
+            foreach (IPAddress a in addresses)
+                if (a.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    chosen = a;
+                    break;
+                }
+
+            entry = (chosen, now + DnsTtlMs);
+            cache[host] = entry;
+        }
+
+        return new IPEndPoint(entry.Address, target.Port);
+    }
+
     private static Socket? GetOrCreate(
         Dictionary<AddressFamily, Socket> sockets, AddressFamily family, List<Task> recvTasks,
         ChameleonStream stream, SemaphoreSlim writeLock, CancellationToken ct)
@@ -81,6 +119,17 @@ public static class UdpRelayServer
         {
             sock = new Socket(family, SocketType.Dgram, ProtocolType.Udp);
             sock.Bind(new IPEndPoint(family == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+            try
+            {
+                // Буфер по умолчанию (~64 КБ на Windows, ~200 КБ на Linux) переполняется на
+                // всплесках (QUIC-загрузка, видео): ядро молча выбрасывает датаграммы.
+                sock.ReceiveBufferSize = 1 << 20;
+                sock.SendBufferSize = 1 << 20;
+            }
+            catch
+            {
+                // ignored: ОС может ограничить размер
+            }
         }
         catch
         {

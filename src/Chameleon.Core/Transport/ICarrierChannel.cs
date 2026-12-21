@@ -12,4 +12,10 @@ public interface ICarrierChannel : IAsyncDisposable
 
     /// <summary>Отправляет один пакет.</summary>
     ValueTask WriteRecordAsync(ReadOnlyMemory<byte> packet, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Сколько байт принято, но ещё не отдано в сеть. Сессия по нему выбирает наименее
+    /// загруженную несущую в мультипути. 0 - канал не буферизует.
+    /// </summary>
+    long QueuedBytes => 0;
 }

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Buffers;
 using System.Collections.Concurrent;
 using Chameleon.Core.Congestion;
@@ -34,7 +35,6 @@ public sealed record FecOptions(int DataShards = 8, int ParityShards = 2, bool E
 /// </summary>
 public sealed class ChameleonSession : IAsyncDisposable
 {
-    private const int MaxTrackedReceived = 4096;
 
     private sealed class Carrier(ICarrierChannel channel)
     {
@@ -47,10 +47,13 @@ public sealed class ChameleonSession : IAsyncDisposable
     }
 
     /// <summary>Неподтверждённый пакет. Изменяемый: ретрансмит и запись в несущую
-    /// обновляют поля на месте (ACK мог успеть удалить его из словаря - это безвредно).</summary>
-    private sealed class InFlight(byte[] plaintext, int length)
+    /// обновляют поля на месте (ACK мог успеть удалить его из словаря - это безвредно).
+    ///
+    /// Буфер арендован из пула и возвращается, когда пакет подтверждён И никто его
+    /// не пишет (счётчик ссылок): ACK может прийти, пока ретрансмит ещё копирует буфер.</summary>
+    private sealed class InFlight(byte[] buffer, int length)
     {
-        public readonly byte[] Plaintext = plaintext;
+        public readonly byte[] Buffer = buffer;
         public readonly int Length = length;
         public long SentTicks = Environment.TickCount64;
         public bool Retransmitted;
@@ -60,9 +63,36 @@ public sealed class ChameleonSession : IAsyncDisposable
 
         /// <summary>Несущая, в которую пакет ушёл последним; null - записать не удалось (живых не было).</summary>
         public volatile Carrier? Via;
+
+        // 1 - ссылка словаря неподтверждённых, +1 - на время первой отправки.
+        private int _refs = 2;
+
+        public bool TryAddRef()
+        {
+            while (true)
+            {
+                int r = Volatile.Read(ref _refs);
+                if (r == 0) return false;
+                if (Interlocked.CompareExchange(ref _refs, r + 1, r) == r) return true;
+            }
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refs) == 0) ArrayPool<byte>.Shared.Return(Buffer);
+        }
     }
 
-    private readonly List<Carrier> _carriers = [];
+    private const int MaxAckRanges = 128;
+
+    /// <summary>ACK не ждёт таймера, если с прошлого набралось столько надёжных пакетов.</summary>
+    private const int AckEveryPackets = 16;
+
+    private const int AckDelayMs = 5;
+
+    // Копия-при-записи: отправка читает массив без замка и без аллокаций.
+    private readonly object _carriersLock = new();
+    private volatile Carrier[] _carriers = [];
     private readonly bool _isClient;
     private readonly TrafficShaper _shaper;
     private readonly int _maxStreamChunk;
@@ -78,8 +108,10 @@ public sealed class ChameleonSession : IAsyncDisposable
     /// <summary>Недавно закрытые потоки собеседника (id -> когда). Под замком <see cref="_early"/>.</summary>
     private readonly Dictionary<ulong, long> _closedPeerStreams = new();
     private const int ClosedStreamTtlMs = 120_000;
-    private readonly SortedSet<ulong> _received = [];
+    private readonly ReceivedWindow _received = new();
     private readonly object _receivedLock = new();
+    private readonly SemaphoreSlim _ackSignal = new(0, 1);
+    private int _reliableSinceAck;
     private readonly CancellationTokenSource _cts = new();
 
     private long _nextPacketNumber;
@@ -105,7 +137,6 @@ public sealed class ChameleonSession : IAsyncDisposable
     /// <summary>Завершается, когда все несущие сессии закрылись (клиент отключился).</summary>
     public Task Completion => _completed.Task;
 
-    private int _rrIndex;
     private int _disposed;
     private Task? _coverLoop;
     private Task? _rtoLoop;
@@ -125,15 +156,20 @@ public sealed class ChameleonSession : IAsyncDisposable
         }
 
         _maxStreamChunk = shaper.Enabled ? Math.Min(cap, shaper.LargestSize - 64) : cap;
-        _carriers.Add(new Carrier(first));
+        _carriers = [new Carrier(first)];
     }
 
     public Action<ChameleonStream>? StreamAccepted { get; set; }
+
     public int CarrierCount
     {
         get
         {
-            lock (_carriers) return _carriers.Count(c => c.Alive);
+            int alive = 0;
+            foreach (Carrier c in _carriers)
+                if (c.Alive)
+                    alive++;
+            return alive;
         }
     }
     public int StreamCount => _streams.Count;
@@ -164,7 +200,7 @@ public sealed class ChameleonSession : IAsyncDisposable
     public void AddCarrier(ICarrierChannel channel)
     {
         var c = new Carrier(channel);
-        lock (_carriers) _carriers.Add(c);
+        lock (_carriersLock) _carriers = [.. _carriers, c];
         StartCarrierLoop(c);
     }
 
@@ -176,11 +212,14 @@ public sealed class ChameleonSession : IAsyncDisposable
         ulong id = (ulong)Interlocked.Add(ref _nextStreamId, 2) - 2;
         var stream = new ChameleonStream(this, id, kind, host, port);
         _streams[id] = stream;
-        await SendReliableAsync(b => BuildStreamOpen(b, NextPacketNumber(), id, kind, host, (ushort)port),
-            cancellationToken).ConfigureAwait(false);
+        byte[] buffer = RentPacket();
+        ulong pn = NextPacketNumber();
+        int length = BuildStreamOpen(buffer, pn, id, kind, host, (ushort)port);
+        await SendReliableAsync(buffer, length, pn, cancellationToken).ConfigureAwait(false);
         return stream;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask SendStreamDataAsync(ulong streamId, ulong offset, ReadOnlyMemory<byte> data,
         CancellationToken cancellationToken)
     {
@@ -188,23 +227,31 @@ public sealed class ChameleonSession : IAsyncDisposable
         while (sent < data.Length)
         {
             int chunk = Math.Min(_maxStreamChunk, data.Length - sent);
-            ReadOnlyMemory<byte> slice = data.Slice(sent, chunk);
-            await SendReliableAsync(
-                b => BuildStreamData(b, NextPacketNumber(), streamId, offset + (ulong)sent, slice.Span),
-                cancellationToken).ConfigureAwait(false);
+            byte[] buffer = RentPacket();
+            ulong pn = NextPacketNumber();
+            int length = BuildStreamData(buffer, pn, streamId, offset + (ulong)sent, data.Span.Slice(sent, chunk));
+            await SendReliableAsync(buffer, length, pn, cancellationToken).ConfigureAwait(false);
             sent += chunk;
         }
     }
 
     internal ValueTask SendStreamFinAsync(ulong streamId, ulong finalOffset, CancellationToken cancellationToken)
-        => SendReliableAsync(b => BuildStreamFin(b, NextPacketNumber(), streamId, finalOffset), cancellationToken);
+    {
+        byte[] buffer = RentPacket();
+        ulong pn = NextPacketNumber();
+        return SendReliableAsync(buffer, BuildStreamFin(buffer, pn, streamId, finalOffset), pn, cancellationToken);
+    }
 
     public ValueTask ResetStreamAsync(ulong streamId, ulong errorCode = 0,
         CancellationToken cancellationToken = default)
     {
         ReleaseStream(streamId);
-        return SendReliableAsync(b => BuildStreamReset(b, NextPacketNumber(), streamId, errorCode), cancellationToken);
+        byte[] buffer = RentPacket();
+        ulong pn = NextPacketNumber();
+        return SendReliableAsync(buffer, BuildStreamReset(buffer, pn, streamId, errorCode), pn, cancellationToken);
     }
+
+    private static byte[] RentPacket() => ArrayPool<byte>.Shared.Rent(Crypto.RecordFormat.MaxPlaintext);
 
     /// <summary>
     /// Поток больше не нужен локальной стороне (relay закончил с ним работу): убрать из
@@ -226,25 +273,26 @@ public sealed class ChameleonSession : IAsyncDisposable
 
     private bool IsPeerStream(ulong streamId) => (streamId & 1) == (_isClient ? 0UL : 1UL);
 
-    /// <summary>Отправляет пакет и запоминает его для ретрансмита, пока не придёт ACK.</summary>
-    private async ValueTask SendReliableAsync(Func<byte[], int> build, CancellationToken cancellationToken)
+    /// <summary>
+    /// Отправляет пакет и запоминает его для ретрансмита, пока не придёт ACK. Забирает
+    /// владение <paramref name="buffer"/> (арендован из пула): он хранится без копирования
+    /// до подтверждения и возвращается в пул по последней ссылке.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendReliableAsync(byte[] buffer, int rawLen, ulong pn,
+        CancellationToken cancellationToken)
     {
-        byte[] scratch = ArrayPool<byte>.Shared.Rent(Crypto.RecordFormat.MaxPlaintext);
+        InFlight? inFlight = null;
         try
         {
-            int rawLen = build(scratch);
-            int length = Pad(scratch, rawLen);
-            
-            VarInt.TryRead(scratch, out ulong pn, out _);
-            byte[] plaintext = scratch.AsSpan(0, length).ToArray();
-
+            int length = Pad(buffer, rawLen);
             await _cc.AcquireAsync(length, cancellationToken).ConfigureAwait(false);
-            var inFlight = new InFlight(plaintext, length);
+            inFlight = new InFlight(buffer, length);
             _unacked[pn] = inFlight;
 
             try
             {
-                inFlight.Via = await SendOnAnyAsync(plaintext, length, cancellationToken).ConfigureAwait(false);
+                inFlight.Via = await SendOnAnyAsync(buffer, length, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -261,13 +309,14 @@ public sealed class ChameleonSession : IAsyncDisposable
             // а Reed-Solomon на каждый блок - заметный CPU прямо в пути отправки.
             if (_fec is not null && CarrierCount > 1)
             {
-                var repairs = _fec.Add(pn, plaintext.AsSpan(0, rawLen), rawLen);
+                var repairs = _fec.Add(pn, buffer.AsSpan(0, rawLen), rawLen);
                 if (repairs is not null) await SendRepairsAsync(repairs, cancellationToken).ConfigureAwait(false);
             }
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(scratch);
+            if (inFlight is null) ArrayPool<byte>.Shared.Return(buffer);
+            else inFlight.Release();
         }
     }
 
@@ -277,6 +326,7 @@ public sealed class ChameleonSession : IAsyncDisposable
     /// await'ится, и суммарная скорость падала до N × скорость худшей. Возвращает
     /// несущую, принявшую пакет, или null, если живых не осталось.
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<Carrier?> SendOnAnyAsync(byte[] plaintext, int length,
         CancellationToken cancellationToken, Carrier? avoid = null)
     {
@@ -291,8 +341,12 @@ public sealed class ChameleonSession : IAsyncDisposable
                 await c.Channel.WriteRecordAsync(plaintext.AsMemory(0, length), cancellationToken)
                     .ConfigureAwait(false);
                 Interlocked.Add(ref _bytesSent, length);
-                Interlocked.Exchange(ref _lastSendTicks, Environment.TickCount64);
+                Volatile.Write(ref _lastSendTicks, Environment.TickCount64);
                 return c;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw; // отмена вызывающего - не повод хоронить несущую
             }
             catch (Exception)
             {
@@ -305,17 +359,23 @@ public sealed class ChameleonSession : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Наименее загруженная живая несущая. Загрузка - байты в очереди отправки канала плюс
+    /// писатели, ждущие места в ней. Запись в канал теперь не ждёт сеть, поэтому одного
+    /// счётчика писателей мало: он почти всегда 0, и выбор вырождался в чередование -
+    /// пакеты двух несущих приходили вперемешку, а пересборка копировала каждую «дыру».
+    /// При равенстве - первая по порядку: пока несущая справляется, поток идёт по ней
+    /// одной и не переупорядочивается; вторая подключается, когда у первой растёт очередь.
+    /// </summary>
     private Carrier? PickCarrier(Carrier? avoid)
     {
-        Carrier[] snapshot;
-        lock (_carriers) snapshot = [.. _carriers];
-        int n = snapshot.Length;
-        int start = (Interlocked.Increment(ref _rrIndex) & int.MaxValue) % n;
+        Carrier[] snapshot = _carriers;
+        if (snapshot.Length == 1) return snapshot[0].Alive ? snapshot[0] : null;
 
         Carrier? best = null, fallback = null;
-        for (int i = 0; i < n; i++)
+        long bestLoad = long.MaxValue;
+        foreach (Carrier c in snapshot)
         {
-            Carrier c = snapshot[(start + i) % n];
             if (!c.Alive) continue;
             if (ReferenceEquals(c, avoid))
             {
@@ -323,7 +383,12 @@ public sealed class ChameleonSession : IAsyncDisposable
                 continue;
             }
 
-            if (best is null || Volatile.Read(ref c.Pending) < Volatile.Read(ref best.Pending)) best = c;
+            long load = c.Channel.QueuedBytes + (long)Volatile.Read(ref c.Pending) * Crypto.RecordFormat.MaxPlaintext;
+            if (load < bestLoad)
+            {
+                best = c;
+                bestLoad = load;
+            }
         }
 
         return best ?? fallback;
@@ -341,8 +406,7 @@ public sealed class ChameleonSession : IAsyncDisposable
             {
                 int length = BuildRepair(buffer, NextPacketNumber(), r);
                 length = Pad(buffer, length);
-                await SendOnAnyAsync(buffer.AsSpan(0, length).ToArray(), length, cancellationToken)
-                    .ConfigureAwait(false);
+                await SendOnAnyAsync(buffer, length, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -373,11 +437,11 @@ public sealed class ChameleonSession : IAsyncDisposable
 
     private async Task RetransmitLoopAsync(CancellationToken cancellationToken)
     {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(20));
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                await Task.Delay(20, cancellationToken).ConfigureAwait(false);
                 if (_unacked.IsEmpty) continue;
 
                 long now = Environment.TickCount64;
@@ -399,11 +463,19 @@ public sealed class ChameleonSession : IAsyncDisposable
                     bool timedOut = multipath && now - f.SentTicks >= rto;
                     if (!carrierDead && !timedOut) continue;
 
-                    if (timedOut && !carrierDead) timeouts++;
-                    f.SentTicks = now;
-                    f.Retransmitted = true;
-                    f.Via = await SendOnAnyAsync(f.Plaintext, f.Length, cancellationToken, avoid: via)
-                        .ConfigureAwait(false);
+                    if (!f.TryAddRef()) continue; // уже подтверждён, буфер вернулся в пул
+                    try
+                    {
+                        if (timedOut && !carrierDead) timeouts++;
+                        f.SentTicks = now;
+                        f.Retransmitted = true;
+                        f.Via = await SendOnAnyAsync(f.Buffer, f.Length, cancellationToken, avoid: via)
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        f.Release();
+                    }
                 }
 
                 if (timeouts > 0)
@@ -422,16 +494,26 @@ public sealed class ChameleonSession : IAsyncDisposable
         }
     }
 
-    /// <summary>Коалесцирование ACK: не на каждый пакет, а не чаще раза в 5 мс.</summary>
+    /// <summary>
+    /// Коалесцирование ACK: раз в <see cref="AckDelayMs"/> мс или раньше, если набралось
+    /// <see cref="AckEveryPackets"/> надёжных пакетов (цикл приёма будит через сигнал).
+    /// На Windows таймер тикает раз в ~15 мс, и ACK только по таймеру тормозил рост окна.
+    /// ACK шлёт отдельная задача, а не цикл приёма: тот никогда не должен ждать запись,
+    /// иначе две стороны, упёршиеся в полные буферы отправки, ждали бы друг друга вечно.
+    /// </summary>
     private async Task AckLoopAsync(CancellationToken cancellationToken)
     {
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                await Task.Delay(5, cancellationToken).ConfigureAwait(false);
-                if (Interlocked.Exchange(ref _ackPending, 0) == 1 && _ackVia is { } via)
-                    await SendAckAsync(via, cancellationToken).ConfigureAwait(false);
+                await _ackSignal.WaitAsync(AckDelayMs, cancellationToken).ConfigureAwait(false);
+                if (Interlocked.Exchange(ref _ackPending, 0) != 1) continue;
+                Volatile.Write(ref _reliableSinceAck, 0);
+
+                Carrier? via = _ackVia;
+                if (via is null || !via.Alive) via = PickCarrier(null);
+                if (via is not null) await SendAckAsync(via, cancellationToken).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -474,20 +556,41 @@ public sealed class ChameleonSession : IAsyncDisposable
     private void ProcessAck(AckFrame ack)
     {
         long now = Environment.TickCount64;
-        foreach (var (lo, hi) in AckedRanges(ack))
+        ulong high = ack.LargestAcked;
+        if (ack.FirstRange > high) return;
+        ulong prevLo = high - ack.FirstRange;
+        AckRange(prevLo, high, now);
+
+        IReadOnlyList<AckRange> ranges = ack.Ranges;
+        for (int i = 0; i < ranges.Count; i++)
         {
-            // Каждый ACK повторяет всё окно приёма (до 4096 номеров), а в полёте обычно
-            // гораздо меньше. Если диапазон шире словаря - дешевле пройти по словарю.
-            if (hi - lo + 1 > (ulong)_unacked.Count)
-            {
-                foreach (var (pn, _) in _unacked)
-                    if (pn >= lo && pn <= hi)
-                        Acked(pn, now);
-            }
-            else
-            {
-                for (ulong pn = lo; pn <= hi && pn >= lo; pn++) Acked(pn, now);
-            }
+            AckRange r = ranges[i];
+            if (prevLo < r.Gap + 2) return;
+            ulong h = prevLo - r.Gap - 2;
+            if (r.Length > h) return;
+            AckRange(h - r.Length, h, now);
+            prevLo = h - r.Length;
+        }
+    }
+
+    private void AckRange(ulong lo, ulong hi, long now)
+    {
+        // Номеров выше отправленных нет: враждебный ACK не заставит крутить пустой цикл.
+        ulong next = (ulong)Volatile.Read(ref _nextPacketNumber);
+        if (lo >= next || _unacked.IsEmpty) return;
+        if (hi >= next) hi = next - 1;
+
+        // Каждый ACK повторяет всё окно приёма (до 4096 номеров), а в полёте обычно
+        // гораздо меньше. Если диапазон шире словаря - дешевле пройти по словарю.
+        if (hi - lo + 1 > (ulong)_unacked.Count)
+        {
+            foreach (var (pn, _) in _unacked)
+                if (pn >= lo && pn <= hi)
+                    Acked(pn, now);
+        }
+        else
+        {
+            for (ulong pn = lo; pn <= hi && pn >= lo; pn++) Acked(pn, now);
         }
     }
 
@@ -496,35 +599,27 @@ public sealed class ChameleonSession : IAsyncDisposable
         if (!_unacked.TryRemove(pn, out var f)) return;
         Interlocked.Add(ref _deliveredBytesInterval, f.Length);
         _cc.OnAck(f.Length, (int)(now - f.SentTicks), f.Retransmitted || f.Sending);
+        f.Release();
     }
 
-    private static IEnumerable<(ulong Lo, ulong Hi)> AckedRanges(AckFrame ack)
-    {
-        ulong high = ack.LargestAcked;
-        if (ack.FirstRange > high) yield break;
-        ulong prevLo = high - ack.FirstRange;
-        yield return (prevLo, high);
-        foreach (var r in ack.Ranges)
-        {
-            if (prevLo < r.Gap + 2) yield break;
-            ulong h = prevLo - r.Gap - 2;
-            if (r.Length > h) yield break;
-            yield return (h - r.Length, h);
-            prevLo = h - r.Length;
-        }
-    }
-
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SendAckAsync(Carrier via, CancellationToken cancellationToken)
     {
-        (ulong largest, ulong firstRange, List<AckRange> ranges) = BuildAckRanges();
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(512);
+        // Буфер полного размера: раньше ACK собирался в 512 байт, и при мультипути (много
+        // «дыр» в окне) не влезал - исключение принималось за смерть несущей.
+        byte[] buffer = RentPacket();
         try
         {
-            int length = BuildAck(buffer, NextPacketNumber(), largest, firstRange, ranges);
+            int length = BuildAck(buffer, NextPacketNumber());
+            if (length == 0) return;
             length = Pad(buffer, length);
-            if (via.Alive)
-                await via.Channel.WriteRecordAsync(buffer.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+            if (!via.Alive) return;
+            await via.Channel.WriteRecordAsync(buffer.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
             Interlocked.Add(ref _bytesSent, length);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception)
         {
@@ -536,54 +631,27 @@ public sealed class ChameleonSession : IAsyncDisposable
         }
     }
 
-    private static int BuildAck(Span<byte> buffer, ulong pn, ulong largest, ulong firstRange, List<AckRange> ranges)
+    /// <summary>Собирает ACK прямо из окна приёма, без промежуточных списков. 0 - подтверждать нечего.</summary>
+    private int BuildAck(Span<byte> buffer, ulong pn)
     {
-        var writer = new PacketWriter(buffer, pn);
-        writer.WriteAck(largest, 0, firstRange, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(ranges));
-        return writer.Length;
-    }
-
-    private (ulong Largest, ulong FirstRange, List<AckRange> Ranges) BuildAckRanges()
-    {
+        Span<AckRange> ranges = stackalloc AckRange[MaxAckRanges];
+        int count;
+        ulong largest, firstRange;
         lock (_receivedLock)
         {
-            var runs = new List<(ulong Lo, ulong Hi)>(4);
-            bool started = false;
-            ulong lo = 0, hi = 0;
-            foreach (ulong pn in _received)
-            {
-                if (!started)
-                {
-                    lo = hi = pn;
-                    started = true;
-                }
-                else if (pn == hi + 1) hi = pn;
-                else
-                {
-                    runs.Add((lo, hi));
-                    lo = hi = pn;
-                }
-            }
-
-            runs.Add((lo, hi));
-
-            var top = runs[^1];
-            ulong largest = top.Hi, firstRange = top.Hi - top.Lo, prevLo = top.Lo;
-            var ranges = new List<AckRange>();
-            for (int i = runs.Count - 2; i >= 0; i--)
-            {
-                var r = runs[i];
-                ranges.Add(new AckRange(prevLo - r.Hi - 2, r.Hi - r.Lo));
-                prevLo = r.Lo;
-            }
-
-            return (largest, firstRange, ranges);
+            if (_received.IsEmpty) return 0;
+            count = _received.BuildAck(ranges, out largest, out firstRange);
         }
+
+        var writer = new PacketWriter(buffer, pn);
+        writer.WriteAck(largest, 0, firstRange, ranges[..count]);
+        return writer.Length;
     }
 
     private async Task ReceiveLoopAsync(Carrier carrier, CancellationToken cancellationToken)
     {
         byte[] buffer = new byte[Crypto.RecordFormat.MaxPlaintext];
+        var frames = new List<Frame>(4);
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -591,7 +659,9 @@ public sealed class ChameleonSession : IAsyncDisposable
                 int n = await carrier.Channel.ReadRecordAsync(buffer, cancellationToken).ConfigureAwait(false);
                 if (n < 0) break;
                 Interlocked.Add(ref _bytesReceived, n);
-                await HandleIncomingAsync(buffer.AsMemory(0, n), carrier, cancellationToken).ConfigureAwait(false);
+                frames.Clear();
+                await HandleIncomingAsync(buffer.AsMemory(0, n), carrier, frames, cancellationToken)
+                    .ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException)
@@ -626,10 +696,10 @@ public sealed class ChameleonSession : IAsyncDisposable
     /// пытаются восстановить потерянные пакеты блока - восстановленные прогоняются
     /// через этот же метод (дедуп не даст обработать дважды, если пакет позже доедет).
     /// </summary>
-    private async ValueTask HandleIncomingAsync(ReadOnlyMemory<byte> record, Carrier? via,
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask HandleIncomingAsync(ReadOnlyMemory<byte> record, Carrier? via, List<Frame> frames,
         CancellationToken cancellationToken, bool fromFec = false)
     {
-        var frames = new List<Frame>();
         ulong pn;
         try
         {
@@ -646,7 +716,6 @@ public sealed class ChameleonSession : IAsyncDisposable
         lock (_receivedLock)
         {
             isNew = _received.Add(pn);
-            if (_received.Count > MaxTrackedReceived) _received.Remove(_received.Min);
         }
 
         if (isNew)
@@ -659,7 +728,7 @@ public sealed class ChameleonSession : IAsyncDisposable
                 {
                     if (_fecDec is not null)
                         foreach (var recovered in _fecDec.OnRepair(repair))
-                            await HandleIncomingAsync(recovered, via, cancellationToken, fromFec: true)
+                            await HandleIncomingAsync(recovered, via, [], cancellationToken, fromFec: true)
                                 .ConfigureAwait(false);
                 }
                 else
@@ -670,16 +739,30 @@ public sealed class ChameleonSession : IAsyncDisposable
         }
         else
         {
-            reliable = frames.Any(f => f is StreamOpenFrame or StreamFrame or StreamFinFrame or StreamResetFrame);
+            foreach (var f in frames)
+                reliable |= f is StreamOpenFrame or StreamFrame or StreamFinFrame or StreamResetFrame;
         }
 
         if (reliable && via is not null)
         {
             _ackVia = via;
-            Interlocked.Exchange(ref _ackPending, 1);
+            Volatile.Write(ref _ackPending, 1);
+            if (Interlocked.Increment(ref _reliableSinceAck) >= AckEveryPackets && _ackSignal.CurrentCount == 0)
+            {
+                Volatile.Write(ref _reliableSinceAck, 0);
+                try
+                {
+                    _ackSignal.Release();
+                }
+                catch (SemaphoreFullException)
+                {
+                    // гонка с другой несущей: сигнал уже взведён
+                }
+            }
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask DispatchAsync(Frame frame, CancellationToken cancellationToken)
     {
         switch (frame)
@@ -782,8 +865,8 @@ public sealed class ChameleonSession : IAsyncDisposable
                 byte[] buffer = ArrayPool<byte>.Shared.Rent(Crypto.RecordFormat.MaxPlaintext);
                 try
                 {
-                    int length = BuildCover(buffer, NextPacketNumber(), size);
-                    await SendOnAnyAsync(buffer.AsSpan(0, length).ToArray(), length, cancellationToken)
+                    int length = BuildCover(buffer, NextPacketNumber(), Math.Min(size, _shaper.LargestSize));
+                    await SendOnAnyAsync(buffer, length, cancellationToken)
                         .ConfigureAwait(false);
                 }
                 finally
@@ -851,7 +934,7 @@ public sealed class ChameleonSession : IAsyncDisposable
         _cts.Cancel();
         _cc.Abort(new ObjectDisposedException(nameof(ChameleonSession)));
         Carrier[] carriers;
-        lock (_carriers) carriers = [.. _carriers];
+        carriers = _carriers;
         foreach (var c in carriers)
         {
             try

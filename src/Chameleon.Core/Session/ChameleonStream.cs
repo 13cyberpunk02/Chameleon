@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Buffers;
 using System.IO.Pipelines;
 using Chameleon.Core.Protocol;
@@ -18,7 +19,12 @@ public sealed class ChameleonStream
         pauseWriterThreshold: 1 << 20, resumeWriterThreshold: 1 << 19, useSynchronizationContext: false));
 
     private readonly SemaphoreSlim _reasmLock = new(1, 1);
-    private readonly SortedDictionary<ulong, byte[]> _segments = new();
+    // Пришедшие раньше своей очереди куски (мультипуть). Буферы арендованы из пула:
+    // при двух несущих так приходит заметная доля пакетов, и копия в новый массив
+    // на каждый давала почти мегабайт мусора на мегабайт трафика.
+    // SortedList: первый элемент - по индексу, без аллокации перечислителя (у SortedDictionary
+    // он выделяет стек на каждый обход); вставка в основном в конец, кусков обычно немного.
+    private readonly SortedList<ulong, (byte[] Buffer, int Length)> _segments = new();
     private ulong _deliveredOffset;
     private ulong? _finalOffset;
     private int _inboundCompleted;
@@ -41,6 +47,7 @@ public sealed class ChameleonStream
     public int TargetPort { get; }
     public PipeReader Input => _inbound.Reader;
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
     {
         ulong offset = _sendOffset;
@@ -56,6 +63,7 @@ public sealed class ChameleonStream
 
     // --- приём с пересборкой по offset (вызывается циклами приёма несущих) ---
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask ReceiveDataAsync(ulong offset, ReadOnlyMemory<byte> data,
         CancellationToken cancellationToken)
     {
@@ -73,7 +81,13 @@ public sealed class ChameleonStream
 
             if (offset > _deliveredOffset)
             {
-                _segments.TryAdd(offset, data.ToArray()); // «дырка» - в буфер
+                // «дырка» - в буфер (повтор того же offset от ретрансмита не храним дважды)
+                if (!_segments.ContainsKey(offset))
+                {
+                    byte[] copy = ArrayPool<byte>.Shared.Rent(data.Length);
+                    data.Span.CopyTo(copy);
+                    _segments.Add(offset, (copy, data.Length));
+                }
             }
             else
             {
@@ -104,6 +118,7 @@ public sealed class ChameleonStream
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask WriteAndAdvanceAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
     {
         _inbound.Writer.Write(data.Span);
@@ -112,23 +127,33 @@ public sealed class ChameleonStream
         if (r.IsCompleted) CompleteInbound();
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask DrainAsync(CancellationToken cancellationToken)
     {
         while (_segments.Count > 0)
         {
-            var first = _segments.First();
-            if (first.Key > _deliveredOffset) break; // всё ещё дырка
+            ulong key = _segments.Keys[0];
+            if (key > _deliveredOffset) break; // всё ещё дырка
 
-            _segments.Remove(first.Key);
-            ReadOnlyMemory<byte> seg = first.Value;
-            if (first.Key < _deliveredOffset)
+            (byte[] Buffer, int Length) value = _segments.Values[0];
+            _segments.RemoveAt(0);
+            try
             {
-                ulong skip = _deliveredOffset - first.Key;
-                if (skip >= (ulong)seg.Length) continue; // дубль
-                seg = seg[(int)skip..];
-            }
+                ReadOnlyMemory<byte> seg = value.Buffer.AsMemory(0, value.Length);
+                if (key < _deliveredOffset)
+                {
+                    ulong skip = _deliveredOffset - key;
+                    if (skip >= (ulong)seg.Length) continue; // дубль
+                    seg = seg[(int)skip..];
+                }
 
-            await WriteAndAdvanceAsync(seg, cancellationToken).ConfigureAwait(false);
+                // Pipe копирует данные в себя при Write - буфер можно вернуть сразу после.
+                await WriteAndAdvanceAsync(seg, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(value.Buffer);
+            }
         }
     }
 

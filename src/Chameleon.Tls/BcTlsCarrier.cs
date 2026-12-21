@@ -13,7 +13,7 @@ public static class BcTlsCarrier
     {
         var network = new NetworkStream(socket, ownsSocket: true);
         var protocol = new TlsClientProtocol(network);
-        var client = new ChromeTlsClient(new BcTlsCrypto(new SecureRandom()), sni);
+        var client = new ChromeTlsClient(new FastBcTlsCrypto(new SecureRandom()), sni);
         
         await Task.Run(() => protocol.Connect(client), cancellationToken).ConfigureAwait(false);
         return new BcDuplexStream(protocol.Stream);

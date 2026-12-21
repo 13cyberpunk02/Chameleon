@@ -97,26 +97,31 @@ public static class UdpDatagram
         int body = BinaryPrimitives.ReadUInt16BigEndian(lenb);
         if (buffer.Length < 2 + body) return false;
 
-        byte[] block = buffer.Slice(2, body).ToArray();
-        int p = 0;
-        byte atyp = block[p++];
-        byte[] addr;
-        if (atyp == UdpTarget.Domain)
-        {
-            int n = block[p++];
-            addr = block[p..(p + n)];
-            p += n;
-        }
-        else
-        {
-            int n = atyp == UdpTarget.IPv4 ? 4 : 16;
-            addr = block[p..(p + n)];
-            p += n;
-        }
+        // Заголовок (atyp + адрес до 1+255 + порт) - на стек; в массив копируется только
+        // полезная нагрузка. Раньше весь блок копировался, а потом ещё раз резался на части.
+        ReadOnlySequence<byte> block = buffer.Slice(2, body);
+        Span<byte> head = stackalloc byte[1 + 1 + 255 + 2];
+        head = head[..(int)Math.Min(head.Length, block.Length)];
+        block.Slice(0, head.Length).CopyTo(head);
 
-        ushort port = BinaryPrimitives.ReadUInt16BigEndian(block.AsSpan(p));
+        int p = 0;
+        if (head.Length < 1) throw new InvalidDataException("Пустая UDP-датаграмма");
+        byte atyp = head[p++];
+        int n = atyp switch
+        {
+            UdpTarget.Domain when head.Length > 1 => head[p++],
+            UdpTarget.IPv4 => 4,
+            UdpTarget.IPv6 => 16,
+            _ => throw new InvalidDataException($"Неизвестный тип адреса UDP: {atyp}"),
+        };
+        if (p + n + 2 > head.Length) throw new InvalidDataException("Обрезанный заголовок UDP-датаграммы");
+
+        byte[] addr = head.Slice(p, n).ToArray();
+        p += n;
+        ushort port = BinaryPrimitives.ReadUInt16BigEndian(head[p..]);
         p += 2;
-        payload = block[p..];
+
+        payload = block.Slice(p).ToArray();
         target = new UdpTarget(atyp, addr, port);
         buffer = buffer.Slice(2 + body);
         return true;

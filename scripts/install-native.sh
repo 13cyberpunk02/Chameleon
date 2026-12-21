@@ -191,11 +191,11 @@ get_source() {
 }
 
 build_server() {
-  info "Устанавливаю .NET 10"
+  info "Устанавливаю .NET 11"
   export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_ROOT="$INSTALL_DIR/dotnet"
   export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 DOTNET_CLI_HOME="$INSTALL_DIR/.dotnet-home"
   curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
-  bash /tmp/dotnet-install.sh --channel 10.0 --install-dir "$DOTNET_ROOT" >/dev/null
+  bash /tmp/dotnet-install.sh --channel 11.0 --install-dir "$DOTNET_ROOT" >/dev/null
   rm -f /tmp/dotnet-install.sh
 
   info "Собираю сервер (несколько минут)"

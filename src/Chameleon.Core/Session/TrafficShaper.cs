@@ -107,7 +107,8 @@ public sealed class TrafficShaper
 
     public bool Enabled => _model.SizeLadder.Length > 0;
     public bool CoverActive => _model.HasCover;
-    public int LargestSize => _model.SizeLadder.Length > 0 ? _model.SizeLadder[^1] : RecordFormat.MaxPlaintext;
+    public int LargestSize =>
+        _model.SizeLadder.Length > 0 ? Math.Min(_model.SizeLadder[^1], RecordFormat.MaxPadded) : RecordFormat.MaxPadded;
 
     public string CurrentModelName => _model.Name;
 
@@ -124,7 +125,7 @@ public sealed class TrafficShaper
     {
         foreach (int size in _model.SizeLadder)
             if (plaintextLength <= size)
-                return size;
+                return Math.Min(size, RecordFormat.MaxPadded);
         return LargestSize;
     }
 

@@ -13,6 +13,8 @@ var examples = new (string Name, string Description, Func<Task> Run)[]
     ("join",      "Присоединение несущих по сети: три несущие в одной сессии",     CarrierJoinExample.RunAsync),
     ("fec",       "FEC: Reed-Solomon, восстановление потерь без ретрансмита",      FecExample.RunAsync),
     ("fecpath",   "FEC в сессии: мультипуть + 20% потерь на несущей (ON vs OFF)",  FecMultipathExample.RunAsync),
+    ("udp",       "UDP через сессию: датаграммы на IP и домен, эхо-сервер",        UdpExample.RunAsync),
+    ("bench",    "Нагрузочный тест: МБ/с, задержка, аллокации на МБ (Release!)",  BenchExample.RunAsync),
 };
 
 string? pick = args.Length > 0 ? args[0].ToLowerInvariant() : null;
