@@ -2,7 +2,9 @@
 FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 COPY . .
-RUN dotnet publish src/Chameleon.Server/Chameleon.Server.csproj -c Release -o /app /p:UseAppHost=false
+# Кэш NuGet переживает пересборку: обновление не скачивает пакеты заново.
+RUN --mount=type=cache,id=chameleon-nuget,target=/root/.nuget/packages \
+    dotnet publish src/Chameleon.Server/Chameleon.Server.csproj -c Release -o /app /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/runtime:11.0 AS runtime
 WORKDIR /app

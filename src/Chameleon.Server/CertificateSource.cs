@@ -6,7 +6,8 @@ namespace Chameleon.Server;
 /// <summary>
 /// Текущий сертификат сервера. Если заданы PEM-файлы (например, от Let's Encrypt), раз в минуту
 /// проверяет их и подменяет сертификат после выпуска или продления, без перезапуска сервера.
-/// Пока файлов нет, отдаёт самоподписанный.
+/// Пока файлов нет, отдаёт самоподписанный. PEM на другое имя, чем SNI (остался от прежнего
+/// домена после перехода на IP или смены домена), не берётся: он выдал бы старый домен.
 /// </summary>
 internal sealed class CertificateSource : IDisposable
 {
@@ -14,15 +15,18 @@ internal sealed class CertificateSource : IDisposable
 
     private readonly string? _certPem;
     private readonly string? _keyPem;
+    private readonly string _sni;
     private readonly Timer? _timer;
     private volatile X509Certificate2 _current;
     private X509Certificate2? _previous; // ещё может участвовать в рукопожатии, начатом до подмены
     private DateTime _loadedStamp;
+    private DateTime _rejectedStamp; // чтобы не писать в журнал про тот же чужой файл каждую минуту
 
     public CertificateSource(string? certPem, string? keyPem, string? pfx, string? pfxPass, string sni)
     {
         _certPem = certPem is { Length: > 0 } ? certPem : null;
         _keyPem = keyPem is { Length: > 0 } ? keyPem : null;
+        _sni = sni;
 
         if (_certPem is not null && _keyPem is not null && TryLoadPem(out var fromPem, out _loadedStamp))
         {
@@ -58,7 +62,7 @@ internal sealed class CertificateSource : IDisposable
         {
             if (!File.Exists(_certPem) || !File.Exists(_keyPem)) return;
             var stamp = Stamp();
-            if (stamp == _loadedStamp) return;
+            if (stamp == _loadedStamp || stamp == _rejectedStamp) return;
             if (!TryLoadPem(out var fresh, out stamp)) return;
 
             var old = _previous;
@@ -98,6 +102,14 @@ internal sealed class CertificateSource : IDisposable
         if (!File.Exists(_certPem) || !File.Exists(_keyPem)) return false;
         stamp = Stamp();
         using var fromPem = X509Certificate2.CreateFromPemFile(_certPem!, _keyPem);
+        if (!fromPem.MatchesHostname(_sni))
+        {
+            _rejectedStamp = stamp;
+            Console.WriteLine($"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss}Z  [cert] {_certPem} выписан на " +
+                              $"{fromPem.GetNameInfo(X509NameType.DnsName, false)}, а SNI сервера {_sni}: " +
+                              "не использую, пока не появится сертификат на нужное имя");
+            return false;
+        }
         // SslStream на Linux требует экспортируемый ключ, загруженный из PKCS#12.
         certificate = LoadPfxBytes(fromPem.Export(X509ContentType.Pfx), null);
         return true;

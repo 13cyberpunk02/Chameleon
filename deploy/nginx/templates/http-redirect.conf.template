@@ -1,0 +1,21 @@
+# Порт 80: проверки Let's Encrypt и перенаправление на https. Образ nginx при запуске
+# подставляет сюда ${CHAMELEON_PORT} и кладёт результат в /etc/nginx/conf.d/.
+server {
+    listen 80 default_server;
+    server_name _;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/acme;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    # Перенаправляем на тот порт, где на самом деле работает сервер: 443 или выбранный при установке.
+    set $https_port "${CHAMELEON_PORT}";
+    location / {
+        if ($https_port = 443) {
+            return 301 https://$host$request_uri;
+        }
+        return 301 https://$host:$https_port$request_uri;
+    }
+}

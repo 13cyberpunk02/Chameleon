@@ -14,6 +14,12 @@ MARKER=/etc/letsencrypt/chameleon-domain
 log() { echo "$(date -u '+%Y-%m-%d %H:%M:%S')Z  [certbot] $*"; }
 
 if [ -z "$DOMAIN" ]; then
+  # Сертификат прежнего домена (перешли на работу по IP) выдавал бы этот домен любому зонду.
+  if [ -e "$LIVE" ] || [ -f "$MARKER" ]; then
+    log "домен убран: удаляю сертификат $(cat "$MARKER" 2>/dev/null)"
+    certbot delete --cert-name chameleon --non-interactive >/dev/null 2>&1 || rm -rf "$LIVE"
+    rm -f "$MARKER"
+  fi
   log "домен не задан: сертификат не нужен, сервер работает по IP"
   trap 'exit 0' TERM INT
   while :; do sleep 86400 & wait $!; done

@@ -128,8 +128,15 @@ ensure_tools() {
     apt-get install -y -qq ca-certificates "${missing[@]}" >/dev/null
   elif command -v dnf >/dev/null; then
     # На этих системах пакет называется iproute, а QR-код необязателен.
-    local names=("${missing[@]/iproute2/iproute}")
-    dnf install -y -q "${names[@]/qrencode/}" >/dev/null
+    local names=() name
+    for name in "${missing[@]}"; do
+      case "$name" in
+        iproute2) names+=(iproute) ;;
+        qrencode) ;;
+        *) names+=("$name") ;;
+      esac
+    done
+    if [ "${#names[@]}" -gt 0 ]; then dnf install -y -q "${names[@]}" >/dev/null; fi
   else
     die "Установите вручную: ${missing[*]}"
   fi
@@ -190,6 +197,15 @@ check_dns() {
   fi
   if [ -n "$SERVER_IP" ] && ! printf ' %s' "$ips" | grep -q " $SERVER_IP "; then
     warn "Домен $domain указывает на ${ips% }, а у этого сервера адрес $SERVER_IP. Исправьте A-запись. В Cloudflare выключите проксирование (серое облако, «DNS only»): через прокси Cloudflare Chameleon не работает."
+  fi
+  # Let's Encrypt и клиенты сначала идут по IPv6: AAAA-запись на чужой адрес ломает и сертификат, и подключение.
+  local ips6 own6
+  ips6="$(getent ahostsv6 "$domain" 2>/dev/null | awk '$1 !~ /^::ffff:/ {print $1}' | sort -u | tr '\n' ' ' || true)"
+  if [ -n "$ips6" ]; then
+    own6="$(ip -6 addr show scope global 2>/dev/null | awk '/inet6/ {sub(/\/.*/, "", $2); print $2}' | tr '\n' ' ')"
+    if ! printf ' %s' "$own6" | grep -qF " ${ips6%% *} "; then
+      warn "У $domain есть AAAA-запись (${ips6% }), но это не IPv6-адрес этого сервера. Удалите её или исправьте: иначе Let's Encrypt не выдаст сертификат, а клиенты с IPv6 не подключатся."
+    fi
   fi
 }
 
@@ -296,7 +312,11 @@ get_source() {
 
 start_containers() {
   info "Собираю и запускаю контейнеры (при первом запуске несколько минут)"
-  compose up -d --build --quiet-pull --remove-orphans
+  # --pull: свежие базовые образы, то есть исправления безопасности .NET, nginx и Alpine.
+  compose build --pull --quiet
+  compose up -d --quiet-pull --remove-orphans
+  # Старые образы после каждого обновления остаются и копятся на маленьком диске VPS.
+  docker image prune -f >/dev/null 2>&1 || true
 
   local i
   for i in $(seq 1 30); do

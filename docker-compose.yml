@@ -9,6 +9,13 @@
 # Проще всего не заполнять их руками, а запустить scripts/install-docker.sh: он спросит домен
 # (Enter - IP этого сервера) и запишет всё сам.
 
+# Журналы контейнеров по умолчанию растут без предела и за месяцы забивают диск VPS.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
 services:
   nginx:
     build: deploy/nginx
@@ -22,6 +29,9 @@ services:
       - "${CHAMELEON_HTTP_PORT:-80}:80" # Let's Encrypt и перенаправление на https
     volumes:
       - acme-webroot:/var/www/acme:ro
+    environment:
+      - CHAMELEON_PORT=${CHAMELEON_PORT:-443} # куда перенаправлять с http
+    logging: *logging
 
   chameleon:
     build: .
@@ -46,6 +56,7 @@ services:
       # Панель: API включается токеном и наружу не публикуется, до него ходит только контейнер panel.
       - CHAMELEON_API_TOKEN=${CHAMELEON_API_TOKEN:-}
       - CHAMELEON_API_TRUST_PROXY=1
+    logging: *logging
 
   certbot:
     image: certbot/certbot:v5.9.0
@@ -62,6 +73,7 @@ services:
       - CHAMELEON_DOMAIN=${CHAMELEON_DOMAIN:-}
       - CHAMELEON_ACME_EMAIL=${CHAMELEON_ACME_EMAIL:-}
       - CHAMELEON_ACME_STAGING=${CHAMELEON_ACME_STAGING:-0} # 1 - тестовые сертификаты, без лимитов
+    logging: *logging
 
   # Веб-панель: docker compose --profile panel up -d --build
   panel:
@@ -74,6 +86,7 @@ services:
       - chameleon
     ports:
       - "127.0.0.1:8080:8080" # только локально: доступ через SSH-туннель
+    logging: *logging
 
 volumes:
   chameleon-data:

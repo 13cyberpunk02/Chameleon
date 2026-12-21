@@ -228,7 +228,8 @@ build_panel() {
 
   # Тот же nginx.conf, что в Docker, но API здесь локальный, а панель не слушает внешние адреса.
   sed -e "s|listen 8080;|listen 127.0.0.1:$PANEL_PORT;|" \
-      -e "s|proxy_pass http://chameleon:9090;|proxy_pass $API_URL;|" \
+      -e "s|set \$chameleon_api http://chameleon:9090;|set \$chameleon_api $API_URL;|" \
+      -e "/resolver 127.0.0.11/d" \
       -e "s|root /usr/share/nginx/html;|root $INSTALL_DIR/panel;|" \
       "$ui/nginx.conf" >"$NGINX_SITE"
   rm -rf "$tmp"

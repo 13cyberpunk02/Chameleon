@@ -2,7 +2,7 @@
 FROM node:24-alpine AS build
 WORKDIR /ui
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN --mount=type=cache,id=chameleon-npm,target=/root/.npm npm ci --no-audit --no-fund
 COPY . .
 RUN npx ng build
 
